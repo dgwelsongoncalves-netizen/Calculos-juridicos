@@ -852,7 +852,8 @@ class NashDataEntryGUI:
             else:
                 honorarios_estimados = round(base_liquida * (hon_pct / 100.0), 2)
 
-            credito_principal = round(base_liquida + valor_multa, 2)
+            # Estimativa: os bloqueios da Aba 4 abatem a dívida (o motor imputa na data, art. 354 CC).
+            credito_principal = max(0.0, round(base_liquida + valor_multa - soma_ded, 2))
             perc_hon_str = f"{hon_pct:g}%"
             base_hon_str = "QUEBRA DE ACORDO"
         else:
@@ -915,7 +916,8 @@ class NashDataEntryGUI:
             texto = (
                 f"Crédito Base Pendente: R$ {m['credito_principal']:,.2f}   -->   "
                 f"(+) Custas a Recuperar: R$ {m['soma_custas']:,.2f}   -->   "
-                f"(+) Honorários Base: R$ {m['honorarios_estimados']:,.2f}"
+                f"(+) Honorários Base: R$ {m['honorarios_estimados']:,.2f}   -->   "
+                f"(-) Bloqueios/Depósitos já abatidos: R$ {m['soma_ded']:,.2f}"
             )
         else:
             texto = (

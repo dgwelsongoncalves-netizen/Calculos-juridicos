@@ -10,7 +10,7 @@ import subprocess
 import re
 from pathlib import Path
 
-__version__ = "4.6.5"
+__version__ = "4.6.6"
 
 # --- VARIÁVEIS GLOBAIS PARA LAZY LOADING ---
 pd = None
@@ -428,6 +428,25 @@ def analisar_viabilidade_financeira(df_danos, df_custas, jg_adversa=False):
     if msg: logging.info(f"[VIABILIDADE] {msg}")
     return proporcao, nivel, msg
 
+def ler_deducoes(xls):
+    """Lê a aba 'Deducoes' (bloqueios e depósitos judiciais), ordenada por data.
+
+    Usada pelo módulo padrão e pelo de quebra de acordo. Retorna DataFrame vazio se a aba
+    não existir ou estiver vazia.
+    """
+    if 'Deducoes' not in xls.sheet_names:
+        return pd.DataFrame()
+    df_ded = pd.read_excel(xls, sheet_name='Deducoes')
+    if not {'Data bloqueio/deposito', 'Valor'} <= set(df_ded.columns):
+        raise EntradaInvalidaError("A aba 'Deducoes' existe, mas não tem as colunas 'Data bloqueio/deposito' e 'Valor'.")
+    df_ded = df_ded.dropna(subset=['Data bloqueio/deposito', 'Valor'], how='all')
+    df_ded['Valor'] = pd.Series([limpar_moeda_estrito(x, f"Aba 'Deducoes', linha {int(i)+2}, 'Valor'") for i, x in df_ded['Valor'].items()], index=df_ded.index, dtype=float)
+    df_ded['Data bloqueio/deposito'] = converter_datas_estrito(df_ded['Data bloqueio/deposito'], 'Deducoes', 'Data bloqueio/deposito')
+    ruim = df_ded[df_ded['Data bloqueio/deposito'].isna() | (df_ded['Valor'] <= 0)]
+    if not ruim.empty:
+        raise EntradaInvalidaError(f"Aba 'Deducoes', linha {int(ruim.index[0]) + 2}: bloqueio/depósito com data em branco ou valor em branco/zero.")
+    return df_ded.sort_values('Data bloqueio/deposito', kind='stable')
+
 # --- 5. PROCESSAMENTO CENTRAL ---
 def executar_nash(caminho_entrada, arquivo_saida):
     preload_heavy_libs()
@@ -490,18 +509,20 @@ def executar_nash(caminho_entrada, arquivo_saida):
             df_pagas = pd.DataFrame()
             total_pago = 0.0
 
-        # Leitura e atualização das Custas Pós-Acordo (Aba 3 - Custas)
-        df_custas_ac = pd.DataFrame()
-        total_custas_ac = 0.0
+        # Leitura das Custas Pós-Acordo (Aba 3 - Custas)
+        df_custas_todas = pd.DataFrame()
         if 'Custas' in xls.sheet_names:
             try:
                 df_c_raw = pd.read_excel(xls, sheet_name='Custas').dropna(subset=['Data Desembolso', 'Valor Histórico'], how='all')
                 if not df_c_raw.empty:
                     df_c_raw['Valor Histórico'] = pd.Series([limpar_moeda(x) for x in df_c_raw['Valor Histórico']], index=df_c_raw.index, dtype=float)
                     df_c_raw['Data Desembolso'] = converter_datas_estrito(df_c_raw['Data Desembolso'], 'Custas', 'Data Desembolso')
-                    df_custas_ac = df_c_raw[(df_c_raw['Data Desembolso'].notna()) & (df_c_raw['Valor Histórico'] > 0)].copy()
+                    df_custas_todas = df_c_raw[(df_c_raw['Data Desembolso'].notna()) & (df_c_raw['Valor Histórico'] > 0)].copy()
             except Exception as e_cust:
                 logging.warning(f"Aviso ao ler custas na quebra de acordo: {e_cust}")
+
+        # Bloqueios/depósitos judiciais (Aba 4). Antes eram ignorados neste módulo.
+        df_bloqueios = ler_deducoes(xls)
 
         # Determinação das datas base do acordo
         if pd.isna(data_acordo_orig):
@@ -515,9 +536,18 @@ def executar_nash(caminho_entrada, arquivo_saida):
         if pd.isna(data_inad):
             data_inad = data_acordo_orig
 
+        if not df_bloqueios.empty and df_bloqueios['Data bloqueio/deposito'].min() < data_inad:
+            raise EntradaInvalidaError("Há bloqueio/depósito (Aba 4) anterior à Data do Inadimplemento. Valores pagos antes da quebra devem ser lançados como parcela paga na Aba 5.")
+
+        # Data de apuração da dívida: hoje ou, havendo bloqueios, a data do 1º bloqueio. Nesse caso a
+        # dívida (saldo + multa + honorários + custas + art. 523) é consolidada nessa data e os bloqueios
+        # são imputados primeiro nos juros e depois no capital (art. 354 do CC), como no módulo padrão.
+        tem_bloqueio = not df_bloqueios.empty
+        data_apuracao = df_bloqueios['Data bloqueio/deposito'].iloc[0] if tem_bloqueio else data_calculo
+
         datas_min_list = [d for d in [data_acordo_orig, data_inad] if pd.notna(d)]
-        if not df_custas_ac.empty:
-            datas_min_list.append(df_custas_ac['Data Desembolso'].min())
+        if not df_custas_todas.empty:
+            datas_min_list.append(df_custas_todas['Data Desembolso'].min())
         df_bcb = carregar_taxas_bcb(min(datas_min_list) if datas_min_list else data_inad)
 
         def get_fator_acordo(regra_alvo, d_cm, d_jur, d_calc):
@@ -530,13 +560,25 @@ def executar_nash(caminho_entrada, arquivo_saida):
             elif regra_alvo == 'R7': return calc_tjmg_taxalegal_retroativa(tabela_tjmg, df_bcb, d_cm, d_jur, d_calc)
             else: return calc_tjmg_juros(tabela_tjmg, d_cm, d_jur, d_calc)
 
-        # Atualiza as custas pós-acordo pela regra do acordo (TJMG sem juros sobre custas, salvo trânsito)
+        def fator_cm_custas(d_ini, d_fim):
+            """Correção das custas pela regra do acordo (TJMG nas regras com tabela TJMG; sem juros)."""
+            if regra_pos in ['R1', 'R3', 'R4', 'R7']:
+                return obter_fator_tjmg(tabela_tjmg, d_ini, d_fim)
+            return get_fator_acordo(regra_pos, d_ini, pd.NaT, d_fim)[0]
+
+        # Custas desembolsadas até a data de apuração entram na consolidação; as posteriores são
+        # lançadas na conta gráfica na data do desembolso.
+        df_custas_ac = pd.DataFrame()
+        total_custas_ac = 0.0
+        df_custas_tardias = pd.DataFrame()
+        if not df_custas_todas.empty:
+            df_custas_ac = df_custas_todas[df_custas_todas['Data Desembolso'] <= data_apuracao].copy()
+            df_custas_tardias = df_custas_todas[df_custas_todas['Data Desembolso'] > data_apuracao].sort_values('Data Desembolso', kind='stable')
         if not df_custas_ac.empty:
             df_custas_ac['Fator CM'] = 1.0
             df_custas_ac['Exigível'] = 0.0
             for idx_c, row_c in df_custas_ac.iterrows():
-                d_c = row_c['Data Desembolso']
-                f_cm_c = obter_fator_tjmg(tabela_tjmg, d_c, data_calculo) if regra_pos in ['R1', 'R3', 'R4', 'R7'] else get_fator_acordo(regra_pos, d_c, pd.NaT, data_calculo)[0]
+                f_cm_c = fator_cm_custas(row_c['Data Desembolso'], data_apuracao)
                 val_c_corr = round(float(row_c['Valor Histórico']) * f_cm_c * prop_custas_ac, 2)
                 df_custas_ac.at[idx_c, 'Fator CM'] = f_cm_c
                 df_custas_ac.at[idx_c, 'Exigível'] = 0.0 if jg else val_c_corr
@@ -544,36 +586,51 @@ def executar_nash(caminho_entrada, arquivo_saida):
 
         evolucao_cc = []
         usa_conta_corrente = modalidade_acordo.startswith("1.") and not df_pagas.empty
+        # Na conta corrente, parcelas pagas depois da data de apuração viram abatimentos na conta gráfica.
+        df_pagas_tardias = pd.DataFrame()
+        if usa_conta_corrente:
+            df_pagas_tardias = df_pagas[df_pagas['Data do Pagamento'] > data_apuracao]
+            df_pagas_ate_apuracao = df_pagas[df_pagas['Data do Pagamento'] <= data_apuracao]
+            usa_conta_corrente = not df_pagas_ate_apuracao.empty
+            if not usa_conta_corrente:
+                df_pagas_tardias = pd.DataFrame()  # no abatimento nominal todas as parcelas já são descontadas
+        base_evolucao = min(data_acordo_orig, df_pagas['Data do Pagamento'].iloc[0]) if usa_conta_corrente else data_inad
+
+        def _fator_delta_cm(d1, d2):
+            if d2 <= d1:
+                return 1.0
+            cm1, _ = get_fator_acordo(regra_pos, base_evolucao, base_evolucao, d1)
+            cm2, _ = get_fator_acordo(regra_pos, base_evolucao, base_evolucao, d2)
+            return (cm2 / cm1) if cm1 > 0 else 1.0
+
+        def _taxa_juros_periodo(d1, d2):
+            dias = max(0, (d2 - d1).days)
+            if dias <= 0:
+                return 0, 0.0
+            if regra_pos in ['R1', 'R3', 'R4']:
+                # Juros moratórios de 1% a.m. simples, pro rata die (1%/30 por dia)
+                return dias, (0.01 * (dias / 30.0))
+            _, j1 = get_fator_acordo(regra_pos, base_evolucao, base_evolucao, d1)
+            _, j2 = get_fator_acordo(regra_pos, base_evolucao, base_evolucao, d2)
+            return dias, max(0.0, j2 - j1)
+
+        def _fator_delta_custas(d1, d2):
+            if d2 <= d1:
+                return 1.0
+            c1, c2 = fator_cm_custas(base_evolucao, d1), fator_cm_custas(base_evolucao, d2)
+            return (c2 / c1) if c1 > 0 else 1.0
 
         if usa_conta_corrente:
             # Evolução Mês a Mês / Evento a Evento (Art. 354 do Código Civil)
-            pagas_agrupadas = df_pagas.groupby('Data do Pagamento', as_index=False).agg({
+            pagas_agrupadas = df_pagas_ate_apuracao.groupby('Data do Pagamento', as_index=False).agg({
                 'Valor Pago (R$)': 'sum',
                 'Identificação / Parcela': lambda s: ' + '.join(str(v) for v in s if str(v).strip())
             }).sort_values('Data do Pagamento')
 
-            data_inicio_cc = min(data_acordo_orig, pagas_agrupadas['Data do Pagamento'].iloc[0])
+            data_inicio_cc = base_evolucao
             princ_atual = float(valor_confessado)
             jur_atual = 0.0
             ult_data = data_inicio_cc
-
-            def _fator_delta_cm(d1, d2):
-                if d2 <= d1:
-                    return 1.0
-                cm1, _ = get_fator_acordo(regra_pos, data_inicio_cc, data_inicio_cc, d1)
-                cm2, _ = get_fator_acordo(regra_pos, data_inicio_cc, data_inicio_cc, d2)
-                return (cm2 / cm1) if cm1 > 0 else 1.0
-
-            def _taxa_juros_periodo(d1, d2):
-                dias = max(0, (d2 - d1).days)
-                if dias <= 0:
-                    return 0, 0.0
-                if regra_pos in ['R1', 'R3', 'R4']:
-                    # Juros moratórios de 1% a.m. simples, pro rata die (1%/30 por dia)
-                    return dias, (0.01 * (dias / 30.0))
-                _, j1 = get_fator_acordo(regra_pos, data_inicio_cc, data_inicio_cc, d1)
-                _, j2 = get_fator_acordo(regra_pos, data_inicio_cc, data_inicio_cc, d2)
-                return dias, max(0.0, j2 - j1)
 
             for _, r_pag in pagas_agrupadas.iterrows():
                 dt_pag = r_pag['Data do Pagamento']
@@ -608,17 +665,17 @@ def executar_nash(caminho_entrada, arquivo_saida):
                 jur_atual = jur_pos
                 ult_data = dt_pag
 
-            if data_calculo > ult_data:
-                f_delta = _fator_delta_cm(ult_data, data_calculo)
+            if data_apuracao > ult_data:
+                f_delta = _fator_delta_cm(ult_data, data_apuracao)
                 princ_corr = round(princ_atual * f_delta, 2)
                 jur_ant_corr = round(jur_atual * f_delta, 2)
-                dias_p, tx_j = _taxa_juros_periodo(ult_data, data_calculo)
+                dias_p, tx_j = _taxa_juros_periodo(ult_data, data_apuracao)
                 jur_periodo = round(princ_corr * tx_j, 2)
                 jur_acum = round(jur_ant_corr + jur_periodo, 2)
 
                 evolucao_cc.append({
-                    "data": data_calculo,
-                    "evento": "Atualização na Data-Base (Sem Pagamento)",
+                    "data": data_apuracao,
+                    "evento": "Atualização até o 1º Bloqueio/Depósito" if tem_bloqueio else "Atualização na Data-Base (Sem Pagamento)",
                     "princ_corr": princ_corr,
                     "dias": dias_p,
                     "juros_acum": jur_acum,
@@ -631,16 +688,18 @@ def executar_nash(caminho_entrada, arquivo_saida):
                 princ_atual = princ_corr
                 jur_atual = jur_acum
 
-            saldo_devedor_base = max(0.0, valor_confessado - total_pago)
-            f_cm_ac, _ = get_fator_acordo(regra_pos, data_inicio_cc, data_inicio_cc, data_calculo)
+            total_pago_consolidacao = float(df_pagas_ate_apuracao['Valor Pago (R$)'].sum())
+            saldo_devedor_base = max(0.0, valor_confessado - total_pago_consolidacao)
+            f_cm_ac, _ = get_fator_acordo(regra_pos, data_inicio_cc, data_inicio_cc, data_apuracao)
             saldo_atualizado_princ = princ_atual
             saldo_atualizado_juros = jur_atual
             f_jur_ac = (saldo_atualizado_juros / saldo_atualizado_princ) if saldo_atualizado_princ > 0 else 0.0
             subtotal_atualizado = round(saldo_atualizado_princ + saldo_atualizado_juros, 2)
         else:
             # Modalidade 2: Abatimento Nominal na Data do Inadimplemento
+            total_pago_consolidacao = total_pago
             saldo_devedor_base = max(0.0, valor_confessado - total_pago)
-            f_cm_ac, f_jur_ac = get_fator_acordo(regra_pos, data_inad, data_inad, data_calculo)
+            f_cm_ac, f_jur_ac = get_fator_acordo(regra_pos, data_inad, data_inad, data_apuracao)
             saldo_atualizado_princ = round(saldo_devedor_base * f_cm_ac, 2)
             saldo_atualizado_juros = round(saldo_atualizado_princ * f_jur_ac, 2)
             subtotal_atualizado = round(saldo_atualizado_princ + saldo_atualizado_juros, 2)
@@ -667,21 +726,37 @@ def executar_nash(caminho_entrada, arquivo_saida):
 
         total_geral = round(total_acordo_quebrado + multa_523 + hon_523, 2)
 
+        historico_bloqueios = []
+        if tem_bloqueio:
+            total_geral = evoluir_conta_grafica_acordo(
+                data_apuracao, data_calculo, saldo_atualizado_princ + valor_multa + valor_hon + multa_523 + hon_523,
+                total_custas_ac, saldo_atualizado_juros, df_bloqueios, df_pagas_tardias, df_custas_tardias,
+                0.0 if jg else prop_custas_ac, _fator_delta_cm, _taxa_juros_periodo, _fator_delta_custas, historico_bloqueios
+            )
+            logging.info(f"[ACORDO] bloqueios={len(df_bloqueios)} imputacao=art.354 consolidacao={data_apuracao:%d/%m/%Y} saldo_final={total_geral:.2f}")
+
         gerar_laudo_acordo(
-            processo, data_inad, regra_pos, valor_confessado, total_pago, saldo_devedor_base,
+            processo, data_inad, regra_pos, valor_confessado, total_pago_consolidacao, saldo_devedor_base,
             f_cm_ac, f_jur_ac, saldo_atualizado_princ, saldo_atualizado_juros, subtotal_atualizado,
             multa_perc, valor_multa, hon_perc, valor_hon, multa_523, hon_523, total_geral,
             df_pagas, arquivo_saida, data_acordo_orig=data_acordo_orig,
             modalidade_acordo=modalidade_acordo, evolucao_cc=evolucao_cc,
-            df_custas_ac=df_custas_ac, total_custas_ac=total_custas_ac, texto_multa=texto_multa, texto_hon=texto_hon
+            df_custas_ac=df_custas_ac, total_custas_ac=total_custas_ac, texto_multa=texto_multa, texto_hon=texto_hon,
+            historico_bloqueios=historico_bloqueios, data_apuracao=data_apuracao
         )
+        custas_analytics = round(total_custas_ac, 2)
+        honorarios_analytics = round(valor_hon + hon_523, 2)
+        creditos_analytics = round(subtotal_atualizado + valor_multa + multa_523, 2)
+        if tem_bloqueio:
+            # Com bloqueios, os créditos do cliente são o saldo final menos custas e honorários.
+            creditos_analytics = round(max(0.0, total_geral - custas_analytics - honorarios_analytics), 2)
         return {
             "proporcao": 0.0,
             "nivel": "NORMAL",
             "mensagem": "",
-            "total_creditos_atualizado": round(subtotal_atualizado + valor_multa + multa_523, 2),
-            "total_custas_atualizado": round(total_custas_ac, 2),
-            "total_honorarios_atualizado": round(valor_hon + hon_523, 2)
+            "total_creditos_atualizado": creditos_analytics,
+            "total_custas_atualizado": custas_analytics,
+            "total_honorarios_atualizado": honorarios_analytics
         }
 
     # --- MÓDULO PADRÃO ---
@@ -908,19 +983,8 @@ def executar_nash(caminho_entrada, arquivo_saida):
         logging.info(f"[HONORARIOS] base=VALOR DA CAUSA regra={'FAZENDA' if is_fazenda else regra_predominante} fator_cm={f_cm_hon:.7f} percentual={hon_perc:.4f}")
         return (valor_causa * f_cm_hon) * hon_perc
 
-    df_deducoes = pd.DataFrame(); tem_deducao = False
-    if 'Deducoes' in xls.sheet_names:
-        df_ded = pd.read_excel(xls, sheet_name='Deducoes')
-        if not {'Data bloqueio/deposito', 'Valor'} <= set(df_ded.columns):
-            raise EntradaInvalidaError("A aba 'Deducoes' existe, mas não tem as colunas 'Data bloqueio/deposito' e 'Valor'.")
-        df_ded = df_ded.dropna(subset=['Data bloqueio/deposito', 'Valor'], how='all')
-        df_ded['Valor'] = pd.Series([limpar_moeda_estrito(x, f"Aba 'Deducoes', linha {int(i)+2}, 'Valor'") for i, x in df_ded['Valor'].items()], index=df_ded.index, dtype=float)
-        df_ded['Data bloqueio/deposito'] = converter_datas_estrito(df_ded['Data bloqueio/deposito'], 'Deducoes', 'Data bloqueio/deposito')
-        ruim = df_ded[df_ded['Data bloqueio/deposito'].isna() | (df_ded['Valor'] <= 0)]
-        if not ruim.empty:
-            raise EntradaInvalidaError(f"Aba 'Deducoes', linha {int(ruim.index[0]) + 2}: bloqueio/depósito com data em branco ou valor em branco/zero.")
-        df_deducoes = df_ded.sort_values('Data bloqueio/deposito', kind='stable')
-        tem_deducao = not df_deducoes.empty
+    df_deducoes = ler_deducoes(xls)
+    tem_deducao = not df_deducoes.empty
 
     total_final_processo = 0.0
     creditos_analytics = 0.0
@@ -1144,6 +1208,78 @@ def executar_nash(caminho_entrada, arquivo_saida):
         'valor_evitado_analytics': float(df_danos['Risco Atual'].sum()) if ('Risco Atual' in df_danos.columns and 'AUTOR' not in atuacao) else 0.0
     }
 
+def evoluir_conta_grafica_acordo(data_inicio, data_fim, principal, custas, juros, df_bloqueios, df_pagas_tardias,
+                                 df_custas_tardias, prop_custas, fator_delta_cm, taxa_juros_periodo, fator_delta_custas, historico):
+    """Evolui a dívida consolidada da quebra de acordo, abatendo bloqueios/depósitos na data de cada um.
+
+    - principal: saldo corrigido + multa e honorários contratuais + multa/honorários do art. 523;
+      recebe correção e juros de mora pela regra do acordo.
+    - custas: recebem só correção monetária (mesmo critério do cálculo sem bloqueios).
+    - Imputação de cada abatimento: primeiro nos juros, depois no capital (art. 354 do CC); o
+      capital (principal e custas) é reduzido proporcionalmente.
+    - O valor que exceder a dívida é apontado como excesso a restituir.
+
+    Preenche `historico` com tuplas (data, evento, principal, custas, juros, valor_abatido, saldo)
+    e retorna o saldo final em data_fim.
+    """
+    saldo = {'P': float(principal), 'C': float(custas), 'J': float(juros), 'data': data_inicio}
+
+    def total():
+        return round(saldo['P'] + saldo['C'] + saldo['J'], 2)
+
+    def registrar(data, evento, abatido=0.0):
+        historico.append((data, evento, round(saldo['P'], 2), round(saldo['C'], 2), round(saldo['J'], 2), round(abatido, 2), total()))
+
+    def avancar(data_alvo):
+        if data_alvo <= saldo['data']:
+            return
+        f_cm = fator_delta_cm(saldo['data'], data_alvo)
+        _, tx_juros = taxa_juros_periodo(saldo['data'], data_alvo)
+        saldo['P'] *= f_cm
+        saldo['J'] = saldo['J'] * f_cm + saldo['P'] * tx_juros
+        saldo['C'] *= fator_delta_custas(saldo['data'], data_alvo)
+        saldo['data'] = data_alvo
+
+    def abater(data, valor, descricao):
+        abate_juros = min(valor, saldo['J'])
+        saldo['J'] -= abate_juros
+        restante = valor - abate_juros
+        capital = saldo['P'] + saldo['C']
+        if restante > capital:
+            excesso = restante - capital
+            saldo['P'] = saldo['C'] = 0.0
+            registrar(data, descricao, valor)
+            historico.append((data, "(!) EXCESSO / RESTITUIR", 0.0, 0.0, 0.0, round(excesso, 2), 0.0))
+            return
+        if capital > 0:
+            saldo['P'] -= restante * saldo['P'] / capital
+            saldo['C'] -= restante * saldo['C'] / capital
+        registrar(data, descricao, valor)
+
+    registrar(data_inicio, "Dívida consolidada (saldo + multa + honorários + custas)")
+    # Ordem no mesmo dia: custas antes dos abatimentos (0), depois parcelas e bloqueios (1).
+    eventos = []
+    for _, c in df_custas_tardias.iterrows():
+        eventos.append((c['Data Desembolso'], 0, 'custa', float(c['Valor Histórico']) * prop_custas, f"(+) Custa: {c.get('Descrição', '')}"))
+    for _, pg in df_pagas_tardias.iterrows():
+        eventos.append((pg['Data do Pagamento'], 1, 'abate', float(pg['Valor Pago (R$)']), f"(-) Parcela paga: {pg.get('Identificação / Parcela', '')}"))
+    for _, b in df_bloqueios.iterrows():
+        id_b = str(b.get('ID / Folha', '')).strip()
+        eventos.append((b['Data bloqueio/deposito'], 1, 'abate', float(b['Valor']), f"(-) Bloqueio/Depósito{f' (ID: {id_b})' if id_b and id_b.lower() != 'nan' else ''}"))
+    for data, _, tipo, valor, descricao in sorted(eventos, key=lambda e: (e[0], e[1])):
+        if data > saldo['data']:
+            avancar(data)
+            registrar(data, "Atualização do saldo")
+        if tipo == 'custa':
+            saldo['C'] += valor
+            registrar(data, descricao)
+        else:
+            abater(data, valor, descricao)
+    if data_fim > saldo['data']:
+        avancar(data_fim)
+        registrar(data_fim, "Atualização final (hoje)")
+    return total()
+
 # --- 6. GERAÇÃO DE RELATÓRIO ESTRATÉGICO INTERNO ---
 def gerar_relatorio_viabilidade(processo, atuacao, jg_adversa, proporcao, nivel, df_danos, df_custas, arquivo_saida_base):
     arquivo_saida_base = Path(arquivo_saida_base)
@@ -1225,10 +1361,12 @@ def gerar_relatorio_viabilidade(processo, atuacao, jg_adversa, proporcao, nivel,
     logging.info(f"Relatório estratégico gerado: {path_final.name}")
 
 # --- 7. GERAÇÃO DE ARQUIVOS PRINCIPAIS ---
-def gerar_laudo_acordo(processo, data_inad, regra_pos, valor_confessado, total_pago, saldo_base, f_cm, f_jur, val_princ, val_juros, subtotal, multa_perc, val_multa, hon_perc, val_hon, multa_523, hon_523, total_geral, df_pagas, arquivo_saida, data_acordo_orig=None, modalidade_acordo="", evolucao_cc=None, df_custas_ac=None, total_custas_ac=0.0, texto_multa="(+) Multa Moratória Contratual:", texto_hon="(+) Honorários de Execução/Retomada:"):
+def gerar_laudo_acordo(processo, data_inad, regra_pos, valor_confessado, total_pago, saldo_base, f_cm, f_jur, val_princ, val_juros, subtotal, multa_perc, val_multa, hon_perc, val_hon, multa_523, hon_523, total_geral, df_pagas, arquivo_saida, data_acordo_orig=None, modalidade_acordo="", evolucao_cc=None, df_custas_ac=None, total_custas_ac=0.0, texto_multa="(+) Multa Moratória Contratual:", texto_hon="(+) Honorários de Execução/Retomada:", historico_bloqueios=None, data_apuracao=None):
     wb = Workbook()
     ws = wb.active
     ws.title = "Quebra de Acordo"
+    historico_bloqueios = historico_bloqueios or []
+    data_apuracao_txt = data_apuracao.strftime('%d/%m/%Y') if (historico_bloqueios and pd.notna(data_apuracao)) else None
 
     f_titulo = Font(name="Arial", size=14, bold=True, color="FFFFFF")
     f_negrito = Font(name="Arial", size=11, bold=True)
@@ -1290,7 +1428,7 @@ def gerar_laudo_acordo(processo, data_inad, regra_pos, valor_confessado, total_p
         linha += 1
 
     if df_custas_ac is not None and not df_custas_ac.empty:
-        ws.merge_cells(f'A{linha}:G{linha}'); ws[f'A{linha}'] = "2. CUSTAS E DESPESAS PROCESSUAIS PÓS-ACORDO"
+        ws.merge_cells(f'A{linha}:G{linha}'); ws[f'A{linha}'] = "2. CUSTAS E DESPESAS PROCESSUAIS PÓS-ACORDO" + (f" (atualizadas até {data_apuracao_txt}, data do 1º bloqueio)" if data_apuracao_txt else "")
         ws[f'A{linha}'].font = f_negrito; ws[f'A{linha}'].fill = fundo_cinza; linha += 1
         cabs_c = ['ID / Folha', 'Descrição da Despesa', 'Data Pagamento', 'Valor Histórico', 'Fator TJMG/CM', 'Valor Atualizado', '']
         for i, t in enumerate(cabs_c, 1):
@@ -1310,7 +1448,7 @@ def gerar_laudo_acordo(processo, data_inad, regra_pos, valor_confessado, total_p
             linha += 1
         linha += 1
 
-    ws.merge_cells(f'A{linha}:G{linha}'); ws[f'A{linha}'] = "RESUMO E ATUALIZAÇÃO DO SALDO DEVEDOR"
+    ws.merge_cells(f'A{linha}:G{linha}'); ws[f'A{linha}'] = f"RESUMO DA DÍVIDA CONSOLIDADA EM {data_apuracao_txt} (DATA DO 1º BLOQUEIO)" if data_apuracao_txt else "RESUMO E ATUALIZAÇÃO DO SALDO DEVEDOR"
     ws[f'A{linha}'].font = f_titulo; ws[f'A{linha}'].fill = fundo_escuro; ws[f'A{linha}'].alignment = Alignment(horizontal="center"); linha += 1
 
     def add_total(desc, val, negrito=False, dest=False, formato=moeda):
@@ -1342,8 +1480,33 @@ def gerar_laudo_acordo(processo, data_inad, regra_pos, valor_confessado, total_p
     if total_custas_ac > 0: add_total("(+) Custas e Despesas Pós-Acordo Atualizadas:", total_custas_ac)
     if multa_523 > 0: add_total("(+) Multa Art. 523 CPC (10%):", multa_523)
     if hon_523 > 0: add_total("(+) Honorários Art. 523 CPC (10%):", hon_523)
-    add_total("TOTAL GERAL DEVIDO PELO DESCUMPRIMENTO:", total_geral, True, True)
-    linha += 1
+    if not historico_bloqueios:
+        add_total("TOTAL GERAL DEVIDO PELO DESCUMPRIMENTO:", total_geral, True, True)
+        linha += 1
+    else:
+        consolidado = round(subtotal + val_multa + val_hon + total_custas_ac + multa_523 + hon_523, 2)
+        add_total(f"(=) DÍVIDA CONSOLIDADA EM {data_apuracao_txt}:", consolidado, True, True)
+        linha += 1
+        ws.merge_cells(f'A{linha}:G{linha}'); ws[f'A{linha}'] = "3. ABATIMENTO DOS BLOQUEIOS/DEPÓSITOS (IMPUTAÇÃO: JUROS E DEPOIS CAPITAL - ART. 354 CC)"
+        ws[f'A{linha}'].font = f_titulo; ws[f'A{linha}'].fill = fundo_escuro; ws[f'A{linha}'].alignment = Alignment(horizontal="center"); linha += 1
+        cabs_b = ['Data', 'Evento', 'Principal + Multa + Hon.', 'Custas', 'Juros', 'Valor Abatido', 'Saldo Devedor']
+        for i, t in enumerate(cabs_b, 1):
+            c = ws.cell(row=linha, column=i, value=t); c.font = f_negrito; c.border = borda; c.fill = fundo_cinza
+            c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        linha += 1
+        for data_ev, evento, princ_ev, custas_ev, juros_ev, abatido_ev, saldo_ev in historico_bloqueios:
+            ws.cell(row=linha, column=1, value=data_ev.strftime('%d/%m/%Y')).border = borda
+            c_ev = ws.cell(row=linha, column=2, value=evento); c_ev.border = borda
+            if "RESTITUIR" in evento: c_ev.font = Font(name="Arial", size=11, bold=True, color="FF0000")
+            elif "Bloqueio" in evento: c_ev.font = f_negrito
+            for col, val in ((3, princ_ev), (4, custas_ev), (5, juros_ev), (7, saldo_ev)):
+                ws.cell(row=linha, column=col, value=val).number_format = moeda; ws.cell(row=linha, column=col).border = borda
+            c_ab = ws.cell(row=linha, column=6, value=abatido_ev if abatido_ev > 0 else "-")
+            c_ab.number_format = moeda if abatido_ev > 0 else 'General'; c_ab.border = borda
+            linha += 1
+        linha += 1
+        add_total("SALDO DEVEDOR FINAL (APÓS BLOQUEIOS/DEPÓSITOS):", total_geral, True, True)
+        linha += 1
 
     ws.column_dimensions['A'].width = 16; ws.column_dimensions['B'].width = 34
     ws.column_dimensions['C'].width = 20; ws.column_dimensions['D'].width = 20

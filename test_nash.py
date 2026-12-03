@@ -331,3 +331,66 @@ def test_relatorio_viabilidade_traz_valores_atualizados(tmp_path, monkeypatch, m
     ws = openpyxl.load_workbook(relatorio).active
     assert ws['C7'].value > 10000  # pedido/condenação atualizados (antes: 0)
     assert ws['C8'].value > 9000   # custas atualizadas (antes: 0)
+
+
+# --- 5. QUEBRA DE ACORDO COM BLOQUEIOS (v4.6.6) ---
+# Antes, o módulo de acordo ignorava a aba 'Deducoes'. Agora a dívida é consolidada na data do
+# 1º bloqueio e cada bloqueio é imputado primeiro nos juros e depois no capital (art. 354 do CC).
+MODALIDADE_NOMINAL = '2. Com Vencimento Antecipado (Abatimento Nominal na Quebra)'
+MODALIDADE_CONTA_CORRENTE = '1. Com Vencimento Antecipado (Conta Corrente / Art. 354 CC)'
+
+def _executar_acordo(tmp_path, monkeypatch, tjmg, bcb, modalidade, bloqueios):
+    monkeypatch.setattr(nash, 'carregar_tjmg', lambda: tjmg)
+    monkeypatch.setattr(nash, 'carregar_taxas_bcb', lambda _d: bcb)
+    monkeypatch.setattr(nash, 'converter_para_pdf', lambda _p: False)
+    entrada, saida = tmp_path / 'entrada.xlsx', tmp_path / 'laudo entrada.xlsx'
+    with pd.ExcelWriter(entrada) as w:
+        pd.DataFrame([['Processo', 'SINTETICO']]).set_index(0).to_excel(w, sheet_name='Parametros', header=False)
+        pd.DataFrame({'ID / Folha': [], 'Descrição': [], 'Data Desembolso': [], 'Valor Histórico': []}).to_excel(w, sheet_name='Custas', index=False)
+        pd.DataFrame({'ID / Folha': [f'B{i}' for i in range(len(bloqueios))], 'Data bloqueio/deposito': [d for d, _ in bloqueios],
+                      'Valor': [v for _, v in bloqueios]}).to_excel(w, sheet_name='Deducoes', index=False)
+        pd.DataFrame([['Modalidade de Vencimento', modalidade], ['Data do Acordo Original', '10/01/2025'], ['Data do Inadimplemento', '10/04/2025'],
+                      ['Valor Original Confessado (Sem Desconto)', '12000'], ['Regra de Atualização Pós-Quebra', 'R1'],
+                      ['Multa Moratória Contratual (%)', '20'], ['Honorários de Retomada/Execução (%)', '20']]).set_index(0).to_excel(w, sheet_name='Acordo_Params', header=False)
+        pd.DataFrame({'Identificação / Parcela': ['P1', 'P2', 'P3'], 'Data do Pagamento': ['10/01/2025', '10/02/2025', '10/03/2025'],
+                      'Valor Pago (R$)': [1000.0] * 3}).to_excel(w, sheet_name='Acordo_Pagas', index=False)
+    res = nash.executar_nash(entrada, saida)
+    ws = openpyxl.load_workbook(next(tmp_path.glob('Quebra_de_Acordo_*.xlsx'))).active
+    return res, [r for r in ws.iter_rows(values_only=True)]
+
+def _linha(linhas, texto):
+    return next(r for r in linhas if r[1] and texto in str(r[1]))
+
+def test_acordo_bloqueio_imputa_juros_e_depois_capital(tmp_path, monkeypatch, mock_tjmg_longo, mock_bcb_distinto):
+    # Modalidade 2, R1 (TJMG sintético 1% a.m. + juros 1% a.m.):
+    # saldo base 12.000 - 3.000 = 9.000; de 04/2025 a 06/2025: fator 1,01^2 = 1,0201 -> 9.180,90;
+    # juros 2% -> 183,62; multa 20% e honorários 20% sobre 9.364,52 = 1.872,90 cada.
+    # Consolidado em 10/06/2025: 9.364,52 + 1.872,90 + 1.872,90 = 13.110,32.
+    # Bloqueio de 3.000: quita os juros (183,62) e 2.816,38 do capital -> capital 10.110,32, juros 0.
+    _, linhas = _executar_acordo(tmp_path, monkeypatch, mock_tjmg_longo, mock_bcb_distinto, MODALIDADE_NOMINAL, [('10/06/2025', 3000.0)])
+    consolidada = _linha(linhas, 'Dívida consolidada')
+    assert consolidada[6] == pytest.approx(13110.32, abs=0.01)
+    bloqueio = _linha(linhas, 'Bloqueio/Depósito')
+    assert bloqueio[2] == pytest.approx(10110.32, abs=0.01)  # principal + multa + honorários
+    assert bloqueio[4] == pytest.approx(0.0, abs=0.01)        # juros quitados primeiro
+    assert bloqueio[5] == pytest.approx(3000.0)
+
+def test_acordo_bloqueio_reduz_total_nas_duas_modalidades(tmp_path, monkeypatch, mock_tjmg_longo, mock_bcb_distinto):
+    for modalidade in (MODALIDADE_NOMINAL, MODALIDADE_CONTA_CORRENTE):
+        sem_dir, com_dir = tmp_path / (modalidade[:1] + 'sem'), tmp_path / (modalidade[:1] + 'com')
+        sem_dir.mkdir(); com_dir.mkdir()
+        _, sem = _executar_acordo(sem_dir, monkeypatch, mock_tjmg_longo, mock_bcb_distinto, modalidade, [])
+        _, com = _executar_acordo(com_dir, monkeypatch, mock_tjmg_longo, mock_bcb_distinto, modalidade, [('10/06/2025', 3000.0)])
+        total_sem = next(r[6] for r in sem if r[0] and 'TOTAL GERAL' in str(r[0]))
+        total_com = next(r[6] for r in com if r[0] and 'SALDO DEVEDOR FINAL' in str(r[0]))
+        assert total_com < total_sem - 3000  # o bloqueio, atualizado até hoje, vale mais que R$ 3.000
+
+def test_acordo_bloqueio_maior_que_divida_aponta_excesso(tmp_path, monkeypatch, mock_tjmg_longo, mock_bcb_distinto):
+    # Excesso = 50.000 - 13.110,32 (dívida consolidada) = 36.889,68.
+    res, linhas = _executar_acordo(tmp_path, monkeypatch, mock_tjmg_longo, mock_bcb_distinto, MODALIDADE_NOMINAL, [('10/06/2025', 50000.0)])
+    assert _linha(linhas, 'RESTITUIR')[5] == pytest.approx(36889.68, abs=0.01)
+    assert next(r[6] for r in linhas if r[0] and 'SALDO DEVEDOR FINAL' in str(r[0])) == pytest.approx(0.0)
+
+def test_acordo_bloqueio_anterior_a_quebra_gera_erro(tmp_path, monkeypatch, mock_tjmg_longo, mock_bcb_distinto):
+    with pytest.raises(nash.EntradaInvalidaError):
+        _executar_acordo(tmp_path, monkeypatch, mock_tjmg_longo, mock_bcb_distinto, MODALIDADE_NOMINAL, [('10/02/2025', 1000.0)])

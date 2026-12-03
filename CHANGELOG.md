@@ -1,6 +1,13 @@
 # Changelog
 
-## [4.6.5] - 2026-12-03
+## [4.6.6] - 2026-12-03
+
+### Corrigido
+- **Quebra de acordo com bloqueios/depósitos:** os valores lançados na Aba 4 eram ignorados nas modalidades 1 e 2 e não apareciam no laudo (defeito antigo, anterior à v4.6.4). Agora a dívida (saldo + multa e honorários contratuais + custas + art. 523) é consolidada na data do 1º bloqueio. Cada bloqueio é imputado primeiro nos juros e depois no capital (art. 354 do CC), e o saldo restante é atualizado pela regra do acordo até hoje. Custas e parcelas posteriores ao 1º bloqueio entram na data em que ocorreram. Bloqueio maior que a dívida aparece como excesso a restituir. Bloqueio anterior à data do inadimplemento gera erro: deve ser lançado como parcela paga.
+- Sem bloqueios, o resultado é idêntico ao da v4.6.5 (84 cenários comparados).
+- O resumo rápido da tela, no modo quebra de acordo, passou a descontar os bloqueios.
+
+ - 2026-12-03
 
 ### Corrigido
 - **Pasta de rede:** o endereço `smb://...` copiado do gerenciador de arquivos era salvo como caminho e a pasta ficava inacessível, mas a tela dizia "configurada". Agora o endereço é convertido (`\\servidor\pasta` no Windows; montagem GVFS no Linux), e a gravação é testada antes de salvar. Configurações antigas com `smb:` são corrigidas ao abrir o programa.
