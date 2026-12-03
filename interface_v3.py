@@ -310,6 +310,8 @@ class NashDataEntryGUI:
             ("Juros sobre Custas", "Combo", ["Não (Sem Juros)", "Sim (Após Trânsito)"], "Cobrar Juros de Mora sobre Custas?"),
             ("Pagamento Voluntário 15d", "Combo", ["Não se aplica", "Sim", "Não", "Parcial"], "Pagou em 15 dias (Multa Art. 523)?"),
             ("Valor Pagamento Parcial (R$)", "Entry", "", "Valor Pago Parcialmente no 523 (R$):"),
+            # A data é necessária para abater o pagamento na data certa (art. 523, §2º, CPC).
+            (nash.CAMPO_DATA_PAGAMENTO_PARCIAL, "Entry", "", "↳ Data do Pagamento Parcial (523):"),
             ("Proporção Honorários (%)", "Entry", "100%", "Proporção de Rateio Honorários (%):"),
             ("Proporção Custas (%)", "Entry", "100%", "Proporção de Rateio Custas (%):")
         ]
@@ -319,6 +321,8 @@ class NashDataEntryGUI:
 
         self.vars_param["Justiça Gratuita"].trace_add("write", self._toggle_data_jg)
         self._toggle_data_jg()
+        self.vars_param["Pagamento Voluntário 15d"].trace_add("write", self._toggle_pagamento_parcial)
+        self._toggle_pagamento_parcial()
 
         lbl_dica = tk.Label(
             frame_esq,
@@ -334,6 +338,13 @@ class NashDataEntryGUI:
         else:
             self.vars_param["Data Concessão JG"].set("")
             self.widgets_param["Data Concessão JG"].config(state="disabled")
+
+    def _toggle_pagamento_parcial(self, *args):
+        """Valor e data do pagamento parcial só ficam editáveis quando o 523 foi pago em parte."""
+        ativo = (self.modo_calculo.get() != "EXECUCAO_EXTRA"
+                 and self.vars_param["Pagamento Voluntário 15d"].get() == "Parcial")
+        for chave in ("Valor Pagamento Parcial (R$)", nash.CAMPO_DATA_PAGAMENTO_PARCIAL):
+            self.widgets_param[chave].config(state="normal" if ativo else "disabled")
 
     def _criar_campos_grade(self, parent, lista_campos):
         parent.columnconfigure(1, weight=1)
@@ -371,20 +382,20 @@ class NashDataEntryGUI:
             self.vars_param["Data do Trânsito"].set("")
             self.vars_param["Pagamento Voluntário 15d"].set("Não se aplica")
             self.vars_param["Valor Pagamento Parcial (R$)"].set("")
+            self.vars_param[nash.CAMPO_DATA_PAGAMENTO_PARCIAL].set("")
             self.vars_param["Juros sobre Custas"].set("Não (Sem Juros)")
 
             self.widgets_param["Data da Sentença"].config(state="disabled")
             self.widgets_param["Data do Trânsito"].config(state="disabled")
             self.widgets_param["Pagamento Voluntário 15d"].config(state="disabled")
-            self.widgets_param["Valor Pagamento Parcial (R$)"].config(state="disabled")
         else:
             self.widgets_param["Data da Sentença"].config(state="normal")
             self.widgets_param["Data do Trânsito"].config(state="normal")
             self.widgets_param["Pagamento Voluntário 15d"].config(state="readonly")
-            self.widgets_param["Valor Pagamento Parcial (R$)"].config(state="normal")
             if modo == "QUEBRA_ACORDO":
                 self.notebook.select(self.tab_acordos)
 
+        self._toggle_pagamento_parcial()
         self.atualizar_resumo_rapido()
 
     def montar_aba_danos(self):
@@ -952,7 +963,7 @@ class NashDataEntryGUI:
             "Processo": "", "Nome do Cliente": "", "Parte Adversa": "", "Atuação": "AUTOR", "Data do Trânsito": "", "Data da Sentença": "",
             "Termo Inicial Juros": "Desembolso", "Data da Citação": "", "Data do Evento": "",
             "Justiça Gratuita": "Não", "Data Concessão JG": "", "Juros sobre Custas": "Não (Sem Juros)",
-            "Pagamento Voluntário 15d": "Não se aplica", "Valor Pagamento Parcial (R$)": "",
+            "Pagamento Voluntário 15d": "Não se aplica", "Valor Pagamento Parcial (R$)": "", nash.CAMPO_DATA_PAGAMENTO_PARCIAL: "",
             "Fazenda Pública": "Não", "Honorários Sucumbência (%)": "10", "Honorários Fixos (R$)": "",
             "Base Honorários": "CONDENAÇÃO", "Valor Causa Original": "", "Data Propositura": "",
             "Proporção Honorários (%)": "100%", "Proporção Custas (%)": "100%"

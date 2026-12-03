@@ -10,7 +10,7 @@ import subprocess
 import re
 from pathlib import Path
 
-__version__ = "4.6.6"
+__version__ = "4.6.7"
 
 # --- VARIÁVEIS GLOBAIS PARA LAZY LOADING ---
 pd = None
@@ -447,6 +447,38 @@ def ler_deducoes(xls):
         raise EntradaInvalidaError(f"Aba 'Deducoes', linha {int(ruim.index[0]) + 2}: bloqueio/depósito com data em branco ou valor em branco/zero.")
     return df_ded.sort_values('Data bloqueio/deposito', kind='stable')
 
+ID_PAGAMENTO_PARCIAL = "Pagamento parcial (art. 523, §2º CPC)"
+CAMPO_DATA_PAGAMENTO_PARCIAL = 'Data Pagamento Parcial'
+
+def incluir_pagamento_parcial(df_deducoes, valor, data):
+    """Inclui o pagamento parcial do art. 523 entre os abatimentos, na data em que foi feito.
+
+    Art. 523, §2º, CPC: havendo pagamento parcial no prazo, multa e honorários de 10% incidem
+    só sobre o restante. Critério do escritório: o restante é o saldo atualizado até hoje
+    (correção + juros) já líquido do pagamento, que é abatido na sua data (art. 354 CC). Isso
+    equivale a apurar a diferença na data do depósito e atualizá-la até hoje.
+
+    Se o mesmo depósito (mesma data e valor) já estiver na Aba 4, não é incluído de novo.
+    Retorna (df_deducoes, ja_estava_na_aba_4).
+    """
+    if not df_deducoes.empty:
+        mesmo = df_deducoes[(df_deducoes['Data bloqueio/deposito'].dt.normalize() == data.normalize())
+                            & ((df_deducoes['Valor'] - float(valor)).abs() < 0.005)]
+        if not mesmo.empty:
+            return df_deducoes, True
+    linha = pd.DataFrame({'ID / Folha': [ID_PAGAMENTO_PARCIAL], 'Data bloqueio/deposito': [data], 'Valor': [float(valor)]})
+    juntos = linha if df_deducoes.empty else pd.concat([df_deducoes, linha], ignore_index=True)
+    return juntos.sort_values('Data bloqueio/deposito', kind='stable'), False
+
+def validar_pagamento_parcial(valor, data):
+    if valor <= 0 or pd.isna(data):
+        raise EntradaInvalidaError("O pagamento voluntário foi marcado como 'Parcial', mas o 'Valor Pagamento Parcial (R$)' ou a 'Data do Pagamento Parcial' não foi preenchido.")
+
+def descricao_abatimento(id_texto):
+    if id_texto == ID_PAGAMENTO_PARCIAL:
+        return f"(-) {ID_PAGAMENTO_PARCIAL}"
+    return f"(-) Bloqueio/Depósito{f' (ID: {id_texto})' if id_texto and id_texto.lower() != 'nan' else ''}"
+
 # --- 5. PROCESSAMENTO CENTRAL ---
 def executar_nash(caminho_entrada, arquivo_saida):
     preload_heavy_libs()
@@ -496,7 +528,14 @@ def executar_nash(caminho_entrada, arquivo_saida):
         base_hon_param = str(get_param('Base dos Honorários', '1. Sobre o Saldo Atualizado', df_orig=df_acordo))
         prop_custas_ac = parse_percent(get_param('Proporção Custas (%)', 100))
 
-        houve_inadimplemento = str(get_param('Pagamento Voluntário 15d', '')).strip().upper() in ['NÃO', 'NAO', 'PARCIAL']
+        status_523_ac = str(get_param('Pagamento Voluntário 15d', '')).strip().upper()
+        inadimplemento_total_ac = status_523_ac in ['NÃO', 'NAO']
+        # Antes, "Parcial" era tratado como "Não" (multa sobre o total, sem descontar o pagamento).
+        inadimplemento_parcial_ac = status_523_ac == 'PARCIAL'
+        valor_parcial_ac = limpar_moeda_estrito(get_param('Valor Pagamento Parcial (R$)', 0.0), "Parâmetro 'Valor Pagamento Parcial (R$)'")
+        data_parcial_ac = get_param(CAMPO_DATA_PAGAMENTO_PARCIAL, is_date=True)
+        if inadimplemento_parcial_ac:
+            validar_pagamento_parcial(valor_parcial_ac, data_parcial_ac)
         jg = str(get_param('Justiça Gratuita', '')).strip().upper() == 'SIM'
 
         try:
@@ -523,6 +562,9 @@ def executar_nash(caminho_entrada, arquivo_saida):
 
         # Bloqueios/depósitos judiciais (Aba 4). Antes eram ignorados neste módulo.
         df_bloqueios = ler_deducoes(xls)
+        if inadimplemento_parcial_ac:
+            df_bloqueios, parcial_ja_na_aba4 = incluir_pagamento_parcial(df_bloqueios, valor_parcial_ac, data_parcial_ac)
+            logging.info(f"[ART523] acordo pagamento_parcial data={data_parcial_ac:%d/%m/%Y} ja_lancado_na_aba4={parcial_ja_na_aba4}")
 
         # Determinação das datas base do acordo
         if pd.isna(data_acordo_orig):
@@ -537,7 +579,7 @@ def executar_nash(caminho_entrada, arquivo_saida):
             data_inad = data_acordo_orig
 
         if not df_bloqueios.empty and df_bloqueios['Data bloqueio/deposito'].min() < data_inad:
-            raise EntradaInvalidaError("Há bloqueio/depósito (Aba 4) anterior à Data do Inadimplemento. Valores pagos antes da quebra devem ser lançados como parcela paga na Aba 5.")
+            raise EntradaInvalidaError("Há bloqueio/depósito (Aba 4) ou pagamento parcial do art. 523 com data anterior à Data do Inadimplemento. Valores pagos antes da quebra devem ser lançados como parcela paga na Aba 5.")
 
         # Data de apuração da dívida: hoje ou, havendo bloqueios, a data do 1º bloqueio. Nesse caso a
         # dívida (saldo + multa + honorários + custas + art. 523) é consolidada nessa data e os bloqueios
@@ -721,8 +763,10 @@ def executar_nash(caminho_entrada, arquivo_saida):
 
         total_acordo_quebrado = round(subtotal_atualizado + valor_multa + valor_hon + total_custas_ac, 2)
 
-        multa_523 = round(total_acordo_quebrado * 0.10, 2) if houve_inadimplemento else 0.0
-        hon_523 = round(total_acordo_quebrado * 0.10, 2) if (houve_inadimplemento and not jg) else 0.0
+        # Inadimplemento total: multa/honorários do 523 sobre a dívida consolidada. No parcial, incidem
+        # depois, sobre o saldo restante atualizado até hoje (art. 523, §2º, CPC) - ver abaixo.
+        multa_523 = round(total_acordo_quebrado * 0.10, 2) if inadimplemento_total_ac else 0.0
+        hon_523 = round(total_acordo_quebrado * 0.10, 2) if (inadimplemento_total_ac and not jg) else 0.0
 
         total_geral = round(total_acordo_quebrado + multa_523 + hon_523, 2)
 
@@ -735,6 +779,21 @@ def executar_nash(caminho_entrada, arquivo_saida):
             )
             logging.info(f"[ACORDO] bloqueios={len(df_bloqueios)} imputacao=art.354 consolidacao={data_apuracao:%d/%m/%Y} saldo_final={total_geral:.2f}")
 
+        multa_523_parcial = hon_523_parcial = 0.0
+        if inadimplemento_parcial_ac and total_geral > 0:
+            base_restante = total_geral
+            multa_523_parcial = round(base_restante * 0.10, 2)
+            hon_523_parcial = 0.0 if jg else round(base_restante * 0.10, 2)
+            ultimo = historico_bloqueios[-1]
+            principal_hist, custas_hist, juros_hist = ultimo[2], ultimo[3], ultimo[4]
+            principal_hist = round(principal_hist + multa_523_parcial, 2)
+            total_geral = round(total_geral + multa_523_parcial, 2)
+            historico_bloqueios.append((data_calculo, "(+) Multa Art. 523, §2º CPC (10% s/ saldo restante)", principal_hist, custas_hist, juros_hist, 0.0, total_geral))
+            if hon_523_parcial > 0:
+                principal_hist = round(principal_hist + hon_523_parcial, 2)
+                total_geral = round(total_geral + hon_523_parcial, 2)
+                historico_bloqueios.append((data_calculo, "(+) Honorários Art. 523, §2º CPC (10% s/ saldo restante)", principal_hist, custas_hist, juros_hist, 0.0, total_geral))
+
         gerar_laudo_acordo(
             processo, data_inad, regra_pos, valor_confessado, total_pago_consolidacao, saldo_devedor_base,
             f_cm_ac, f_jur_ac, saldo_atualizado_princ, saldo_atualizado_juros, subtotal_atualizado,
@@ -745,7 +804,7 @@ def executar_nash(caminho_entrada, arquivo_saida):
             historico_bloqueios=historico_bloqueios, data_apuracao=data_apuracao
         )
         custas_analytics = round(total_custas_ac, 2)
-        honorarios_analytics = round(valor_hon + hon_523, 2)
+        honorarios_analytics = round(valor_hon + hon_523 + hon_523_parcial, 2)
         creditos_analytics = round(subtotal_atualizado + valor_multa + multa_523, 2)
         if tem_bloqueio:
             # Com bloqueios, os créditos do cliente são o saldo final menos custas e honorários.
@@ -778,7 +837,10 @@ def executar_nash(caminho_entrada, arquivo_saida):
         houve_inadimplemento_parcial = False
         
     houve_inadimplemento = houve_inadimplemento_total or houve_inadimplemento_parcial
-        
+    data_pago_parcial = get_param(CAMPO_DATA_PAGAMENTO_PARCIAL, is_date=True)
+    if houve_inadimplemento_parcial:
+        validar_pagamento_parcial(valor_pago_parcial, data_pago_parcial)
+
     hon_perc = parse_percent(get_param('Honorários Sucumbência (%)', get_param('Honorários Sucumbência', 10.0)))
     hon_fixo = limpar_moeda_estrito(get_param('Honorários Fixos (R$)', 0.0), "Parâmetro 'Honorários Fixos (R$)'")
     valor_causa = limpar_moeda_estrito(get_param('Valor Causa Original', 0.0), "Parâmetro 'Valor Causa Original'")
@@ -984,6 +1046,9 @@ def executar_nash(caminho_entrada, arquivo_saida):
         return (valor_causa * f_cm_hon) * hon_perc
 
     df_deducoes = ler_deducoes(xls)
+    if houve_inadimplemento_parcial:
+        df_deducoes, parcial_ja_na_aba4 = incluir_pagamento_parcial(df_deducoes, valor_pago_parcial, data_pago_parcial)
+        logging.info(f"[ART523] pagamento_parcial data={data_pago_parcial:%d/%m/%Y} ja_lancado_na_aba4={parcial_ja_na_aba4}")
     tem_deducao = not df_deducoes.empty
 
     total_final_processo = 0.0
@@ -1017,11 +1082,8 @@ def executar_nash(caminho_entrada, arquivo_saida):
         hon_exigivel_princ = 0.0 if jg_adversa else hon_calc_princ
         hon_exigivel_juros = 0.0 if jg_adversa else hon_calc_juros
 
-        base_multa_bruta = subtotal_princ + subtotal_juros + hon_exigivel_princ + hon_exigivel_juros
-        if houve_inadimplemento_parcial:
-            base_multa = max(0.0, base_multa_bruta - valor_pago_parcial)
-        else:
-            base_multa = base_multa_bruta
+        # Pagamento parcial do 523 sempre é tratado como abatimento datado (conta gráfica, abaixo).
+        base_multa = subtotal_princ + subtotal_juros + hon_exigivel_princ + hon_exigivel_juros
 
         valor_multa = (base_multa * 0.10) if houve_inadimplemento else 0.0
         hon_523 = (base_multa * 0.10) if (houve_inadimplemento and not jg_adversa) else 0.0
@@ -1035,8 +1097,7 @@ def executar_nash(caminho_entrada, arquivo_saida):
             (subtotal_princ + subtotal_juros), (hon_exigivel_princ + hon_exigivel_juros),
             valor_multa, hon_523, total_final_processo, arquivo_saida,
             houve_inadimplemento, termo_juros_raw, [], base_hon, prop_hon,
-            prop_custas, hon_perc, hon_fixo,
-            valor_pago_parcial=(valor_pago_parcial if houve_inadimplemento_parcial else 0.0)
+            prop_custas, hon_perc, hon_fixo
         )
 
     else:
@@ -1088,6 +1149,7 @@ def executar_nash(caminho_entrada, arquivo_saida):
             s = sal(grupo_pred); s[0] += hon_suc_princ; s[1] += hon_suc_jur
             historico_cg.append((data_corte, f"(+) Honorários Suc. ({f'{hon_perc*100:.0f}%' if hon_fixo==0 else 'Fixos'}{f' rateados a {prop_hon*100:.0f}%' if prop_hon<1.0 else ''})", hon_suc_princ, hon_suc_jur, 0.0, P_tot()+J_tot()))
 
+        hon_523_cg = 0.0
         if houve_inadimplemento_total:
             base_multa = P_tot() + J_tot()
             multa_523 = base_multa * 0.10
@@ -1095,6 +1157,7 @@ def executar_nash(caminho_entrada, arquivo_saida):
             historico_cg.append((data_corte, "(+) Multa Art. 523 CPC (10%)", multa_523, 0.0, 0.0, P_tot()+J_tot()))
             if not jg_adversa:
                 hon_523 = base_multa * 0.10
+                hon_523_cg += hon_523
                 sal(grupo_pred)[0] += hon_523
                 historico_cg.append((data_corte, "(+) Honorários Art. 523 CPC (10%)", hon_523, 0.0, 0.0, P_tot()+J_tot()))
 
@@ -1135,7 +1198,7 @@ def executar_nash(caminho_entrada, arquivo_saida):
             data_ded = row['Data bloqueio/deposito']
             valor_ded = float(row['Valor'])
             id_deposito = str(row.get('ID / Folha', row.get('ID', ''))).strip()
-            str_id = f" (ID: {id_deposito})" if id_deposito and id_deposito.lower() != 'nan' else ""
+            desc_abatimento = descricao_abatimento(id_deposito)
 
             despesas_tardias = df_danos[(df_danos['Data Desembolso'] > ultima_data) & (df_danos['Data Desembolso'] <= data_ded) & (df_danos['Valor Histórico'] > 0)].sort_values('Data Desembolso', kind='stable')
             for _, nd in despesas_tardias.iterrows(): incluir_despesa(nd)
@@ -1156,12 +1219,12 @@ def executar_nash(caminho_entrada, arquivo_saida):
             if abate_princ > P0:
                 excesso = abate_princ - P0
                 for s in saldos.values(): s[0] = 0.0
-                historico_cg.append((data_ded, f"(-) Bloqueio/Depósito{str_id}", 0.0, J_tot(), valor_ded, 0.0))
+                historico_cg.append((data_ded, desc_abatimento, 0.0, J_tot(), valor_ded, 0.0))
                 historico_cg.append((data_ded, "(!) EXCESSO / RESTITUIR", 0.0, 0.0, excesso, 0.0))
             else:
                 if P0 > 0:
                     for s in saldos.values(): s[0] -= abate_princ * (s[0] / P0)
-                historico_cg.append((data_ded, f"(-) Bloqueio/Depósito{str_id}", P_tot(), J_tot(), valor_ded, P_tot()+J_tot()))
+                historico_cg.append((data_ded, desc_abatimento, P_tot(), J_tot(), valor_ded, P_tot()+J_tot()))
 
         despesas_finais = df_danos[(df_danos['Data Desembolso'] > ultima_data) & (df_danos['Valor Histórico'] > 0)].sort_values('Data Desembolso', kind='stable')
         for _, nd in despesas_finais.iterrows(): incluir_despesa(nd)
@@ -1174,25 +1237,27 @@ def executar_nash(caminho_entrada, arquivo_saida):
             historico_cg.append((data_calculo, "Atualização Final (Hoje)", P_tot(), J_tot(), 0.0, P_tot()+J_tot()))
 
         if houve_inadimplemento_parcial and (P_tot() + J_tot()) > 0:
-            base_remanescente = max(0.0, (P_tot() + J_tot()) - valor_pago_parcial)
+            # O saldo de hoje já está líquido do pagamento parcial, abatido na sua data e
+            # atualizado junto com a dívida. Subtrair o valor nominal de novo seria descontá-lo duas vezes.
+            base_remanescente = P_tot() + J_tot()
             multa_523 = base_remanescente * 0.10
             sal(grupo_pred)[0] += multa_523
             historico_cg.append((data_calculo, "(+) Multa Art. 523, §2º CPC (10% s/ Saldo Remanescente)", multa_523, 0.0, 0.0, P_tot()+J_tot()))
             if not jg_adversa:
                 hon_523 = base_remanescente * 0.10
+                hon_523_cg += hon_523
                 sal(grupo_pred)[0] += hon_523
                 historico_cg.append((data_calculo, "(+) Honorários Art. 523, §2º CPC (10% s/ Saldo Remanescente)", hon_523, 0.0, 0.0, P_tot()+J_tot()))
 
         total_final_processo = P_tot() + J_tot()
-        creditos_analytics = round(max(0.0, total_final_processo - custas_analytics - (hon_suc_princ + hon_suc_jur)), 2)
-        honorarios_analytics = round(hon_suc_princ + hon_suc_jur, 2)
+        honorarios_analytics = round(hon_suc_princ + hon_suc_jur + hon_523_cg, 2)
+        creditos_analytics = round(max(0.0, total_final_processo - custas_analytics - honorarios_analytics), 2)
 
         gerar_laudo_excel(
             processo, teve_transito, jg_adversa, df_danos, df_custas,
             0, 0, 0, 0, total_final_processo, arquivo_saida,
             houve_inadimplemento, termo_juros_raw, historico_cg, base_hon,
-            prop_hon, prop_custas, hon_perc, hon_fixo,
-            valor_pago_parcial=(valor_pago_parcial if houve_inadimplemento_parcial else 0.0)
+            prop_hon, prop_custas, hon_perc, hon_fixo
         )
 
     if 'AUTOR' not in atuacao and 'Risco Atual' in df_danos.columns and df_danos['Risco Atual'].sum() > 0:
@@ -1265,7 +1330,7 @@ def evoluir_conta_grafica_acordo(data_inicio, data_fim, principal, custas, juros
         eventos.append((pg['Data do Pagamento'], 1, 'abate', float(pg['Valor Pago (R$)']), f"(-) Parcela paga: {pg.get('Identificação / Parcela', '')}"))
     for _, b in df_bloqueios.iterrows():
         id_b = str(b.get('ID / Folha', '')).strip()
-        eventos.append((b['Data bloqueio/deposito'], 1, 'abate', float(b['Valor']), f"(-) Bloqueio/Depósito{f' (ID: {id_b})' if id_b and id_b.lower() != 'nan' else ''}"))
+        eventos.append((b['Data bloqueio/deposito'], 1, 'abate', float(b['Valor']), descricao_abatimento(id_b)))
     for data, _, tipo, valor, descricao in sorted(eventos, key=lambda e: (e[0], e[1])):
         if data > saldo['data']:
             avancar(data)

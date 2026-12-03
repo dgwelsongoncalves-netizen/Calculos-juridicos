@@ -176,63 +176,6 @@ def test_integracao_custas_leinova_com_conta_grafica(tmp_path):
     assert valor_exigivel > 0.0, "Erro Crítico: O valor exigível das custas ficou a zeros na Conta Gráfica!"
     assert valor_exigivel > 464.64, "Erro: O valor exigível não sofreu atualização monetária."
 
-def test_pagamento_parcial_art_523(tmp_path):
-    df_param = pd.DataFrame([
-        ['Processo', 'Teste Pagamento Parcial 523'],
-        ['Pagamento Voluntário 15d', 'PARCIAL'],
-        ['Valor Pagamento Parcial (R$)', '2000.00'],
-        ['Honorários Sucumbência (%)', '10'],
-        ['Base Honorários', 'CONDENAÇÃO'],
-        ['Proporção Honorários (%)', '100'],
-        ['Proporção Custas (%)', '100']
-    ]).set_index(0)
-
-    df_danos = pd.DataFrame({
-        'ID / Folha': ['DANO-1'], 'Descrição': ['Principal'], 
-        'Data Desembolso': ['01/01/2026'], 'Valor Histórico': [10000.0], 
-        'Regra': ['R2']
-    })
-
-    df_custas = pd.DataFrame(columns=['ID / Folha', 'Descrição', 'Data Desembolso', 'Valor Histórico'])
-    df_deducoes = pd.DataFrame(columns=['Data bloqueio/deposito', 'Valor'])
-
-    input_file = tmp_path / "entrada_parcial.xlsx"
-    output_file = tmp_path / "Laudo_parcial.xlsx"
-
-    with pd.ExcelWriter(input_file) as writer:
-        df_param.to_excel(writer, sheet_name='Parametros', header=False)
-        df_danos.to_excel(writer, sheet_name='Danos', index=False)
-        df_custas.to_excel(writer, sheet_name='Custas', index=False)
-        df_deducoes.to_excel(writer, sheet_name='Deducoes', index=False)
-
-    nash.executar_nash(input_file, output_file)
-    assert output_file.exists(), "O laudo não foi gerado."
-
-    wb = openpyxl.load_workbook(output_file)
-    ws = wb['Laudo de Liquidação']
-
-    subtotal = 0.0
-    honorarios = 0.0
-    achou_multa = False
-    valor_multa = 0.0
-
-    # Extrai dinamicamente os valores exatos do laudo gerado
-    for row in ws.iter_rows(values_only=True):
-        col0 = str(row[0]) if row[0] else ""
-        if "SUBTOTAL (Principal + Custas Atualizados):" in col0:
-            subtotal = float(row[7])
-        elif "Honorários Acumulados" in col0:
-            honorarios = float(row[7])
-        elif "Multa Art. 523" in col0:
-            achou_multa = True
-            valor_multa = float(row[7])
-
-    assert achou_multa, "Multa do 523 não foi lançada no laudo."
-    
-    # Valida se a multa corresponde exatamente a 10% da base bruta menos os R$ 2.000,00
-    multa_esperada = ((subtotal + honorarios) - 2000.0) * 0.10
-    assert valor_multa == pytest.approx(multa_esperada, rel=1e-4), "O pagamento parcial de R$ 2.000,00 não foi deduzido corretamente da base da multa."
-
 # --- 4. REGRESSÕES DA v4.6.4 (dados sintéticos; taxas distintas para separar correção de juros) ---
 # TJMG sintético: 1% a.m. | IPCA: 0,4% a.m. | Selic: 1% a.m. Assim, um fator "só de correção"
 # que contenha Selic fica visivelmente diferente do IPCA puro.
@@ -394,3 +337,72 @@ def test_acordo_bloqueio_maior_que_divida_aponta_excesso(tmp_path, monkeypatch, 
 def test_acordo_bloqueio_anterior_a_quebra_gera_erro(tmp_path, monkeypatch, mock_tjmg_longo, mock_bcb_distinto):
     with pytest.raises(nash.EntradaInvalidaError):
         _executar_acordo(tmp_path, monkeypatch, mock_tjmg_longo, mock_bcb_distinto, MODALIDADE_NOMINAL, [('10/02/2025', 1000.0)])
+
+
+# --- 6. PAGAMENTO PARCIAL DO ART. 523, §2º, CPC (v4.6.7) ---
+# Critério do escritório: multa e honorários de 10% incidem sobre o saldo restante atualizado até
+# hoje (correção + juros), já líquido do pagamento parcial, que é abatido na sua data (juros
+# primeiro, art. 354 CC). Antes, o valor pago era subtraído pelo valor nominal, sem atualização.
+PARAMS_PARCIAL = [['Processo', 'SINTETICO'], ['Honorários Sucumbência (%)', '0'], ['Pagamento Voluntário 15d', 'Parcial'],
+                  ['Valor Pagamento Parcial (R$)', '4000'], [nash.CAMPO_DATA_PAGAMENTO_PARCIAL, '10/03/2025']]
+DANO_PARCIAL = {'ID / Folha': ['1'], 'Descrição': ['Dano'], 'Data Desembolso': ['10/01/2025'], 'Valor Histórico': [10000.0], 'Regra': ['R1']}
+
+def _executar_parcial(tmp_path, monkeypatch, tjmg, bcb, params, deducoes=None):
+    monkeypatch.setattr(nash, 'carregar_tjmg', lambda: tjmg)
+    monkeypatch.setattr(nash, 'carregar_taxas_bcb', lambda _d: bcb)
+    monkeypatch.setattr(nash, 'converter_para_pdf', lambda _p: False)
+    entrada, saida = tmp_path / 'entrada.xlsx', tmp_path / 'laudo entrada.xlsx'
+    with pd.ExcelWriter(entrada) as w:
+        pd.DataFrame(params).set_index(0).to_excel(w, sheet_name='Parametros', header=False)
+        pd.DataFrame(DANO_PARCIAL).to_excel(w, sheet_name='Danos', index=False)
+        pd.DataFrame({'ID / Folha': [], 'Descrição': [], 'Data Desembolso': [], 'Valor Histórico': []}).to_excel(w, sheet_name='Custas', index=False)
+        pd.DataFrame(deducoes or {'ID / Folha': [], 'Data bloqueio/deposito': [], 'Valor': []}).to_excel(w, sheet_name='Deducoes', index=False)
+    res = nash.executar_nash(entrada, saida)
+    ws = openpyxl.load_workbook(saida).active
+    final = next(r[7] for r in ws.iter_rows(values_only=True) if r[0] and 'SALDO DEVEDOR FINAL' in str(r[0]))
+    return res, final
+
+def _esperado_parcial():
+    # Saldo de 6.405,02 em 03/2025, atualizado até o mês atual pela R1 (n meses), + 20% (multa e hon. 523).
+    hoje = pd.Timestamp.today()
+    n = (hoje.year - 2025) * 12 + hoje.month - 3
+    return 6405.02 * (1.01 ** n) * (1 + 0.01 * n) * 1.20
+
+def test_parcial_523_incide_sobre_saldo_restante_atualizado(tmp_path, monkeypatch, mock_tjmg_longo, mock_bcb_distinto):
+    res, final = _executar_parcial(tmp_path, monkeypatch, mock_tjmg_longo, mock_bcb_distinto, PARAMS_PARCIAL)
+    assert final == pytest.approx(_esperado_parcial(), abs=0.05)
+    # Honorários do 523 (10% do saldo restante) entram no total de honorários do painel.
+    assert res['total_honorarios_atualizado'] == pytest.approx(_esperado_parcial() / 1.2 * 0.10, abs=0.05)
+
+def test_parcial_523_ja_lancado_na_aba4_nao_desconta_duas_vezes(tmp_path, monkeypatch, mock_tjmg_longo, mock_bcb_distinto):
+    deducoes = {'ID / Folha': ['DEP-1'], 'Data bloqueio/deposito': ['10/03/2025'], 'Valor': [4000.0]}
+    _, final = _executar_parcial(tmp_path, monkeypatch, mock_tjmg_longo, mock_bcb_distinto, PARAMS_PARCIAL, deducoes)
+    assert final == pytest.approx(_esperado_parcial(), abs=0.05)
+
+def test_parcial_523_sem_data_gera_erro(tmp_path, monkeypatch, mock_tjmg_longo, mock_bcb_distinto):
+    params = [linha for linha in PARAMS_PARCIAL if linha[0] != nash.CAMPO_DATA_PAGAMENTO_PARCIAL]
+    with pytest.raises(nash.EntradaInvalidaError):
+        _executar_parcial(tmp_path, monkeypatch, mock_tjmg_longo, mock_bcb_distinto, params)
+
+def test_acordo_parcial_523_incide_sobre_restante(tmp_path, monkeypatch, mock_tjmg_longo, mock_bcb_distinto):
+    # Quebra de acordo (modalidade 2): sem 523 na consolidação; o pagamento parcial de 3.000 em
+    # 10/06/2025 abate a dívida consolidada (13.110,32) e a multa/honorários de 10% incidem sobre o
+    # saldo restante de hoje. Antes, "Parcial" era tratado como "Não" (10% sobre o total).
+    monkeypatch.setattr(nash, 'carregar_tjmg', lambda: mock_tjmg_longo)
+    monkeypatch.setattr(nash, 'carregar_taxas_bcb', lambda _d: mock_bcb_distinto)
+    monkeypatch.setattr(nash, 'converter_para_pdf', lambda _p: False)
+    entrada = tmp_path / 'entrada.xlsx'
+    with pd.ExcelWriter(entrada) as w:
+        pd.DataFrame([['Processo', 'SINTETICO'], ['Pagamento Voluntário 15d', 'Parcial'], ['Valor Pagamento Parcial (R$)', '3000'],
+                      [nash.CAMPO_DATA_PAGAMENTO_PARCIAL, '10/06/2025']]).set_index(0).to_excel(w, sheet_name='Parametros', header=False)
+        pd.DataFrame([['Modalidade de Vencimento', MODALIDADE_NOMINAL], ['Data do Acordo Original', '10/01/2025'], ['Data do Inadimplemento', '10/04/2025'],
+                      ['Valor Original Confessado (Sem Desconto)', '12000'], ['Regra de Atualização Pós-Quebra', 'R1']]).set_index(0).to_excel(w, sheet_name='Acordo_Params', header=False)
+        pd.DataFrame({'Identificação / Parcela': ['P1', 'P2', 'P3'], 'Data do Pagamento': ['10/01/2025', '10/02/2025', '10/03/2025'],
+                      'Valor Pago (R$)': [1000.0] * 3}).to_excel(w, sheet_name='Acordo_Pagas', index=False)
+    nash.executar_nash(entrada, tmp_path / 'laudo entrada.xlsx')
+    linhas = list(openpyxl.load_workbook(next(tmp_path.glob('Quebra_de_Acordo_*.xlsx'))).active.iter_rows(values_only=True))
+    assert _linha(linhas, 'Dívida consolidada')[6] == pytest.approx(13110.32, abs=0.01)  # sem 523 na consolidação
+    assert _linha(linhas, 'Pagamento parcial')[2] == pytest.approx(10110.32, abs=0.01)
+    saldo_antes_523 = _linha(linhas, 'Atualização final')[6]
+    assert _linha(linhas, 'Multa Art. 523, §2º')[6] == pytest.approx(saldo_antes_523 * 1.10, abs=0.02)
+    assert _linha(linhas, 'Honorários Art. 523, §2º')[6] == pytest.approx(saldo_antes_523 * 1.20, abs=0.02)

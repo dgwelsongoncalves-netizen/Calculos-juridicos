@@ -1,6 +1,17 @@
 # Changelog
 
-## [4.6.6] - 2026-12-03
+## [4.6.7] - 2026-12-03
+
+### Corrigido
+- **Pagamento parcial do art. 523, §2º, CPC:** o valor pago era subtraído pelo valor nominal, sem atualização, do total atualizado até hoje. Isso aumentava a base da multa e dos honorários. Se o depósito também estivesse na Aba 4, era descontado duas vezes. Agora o pagamento é abatido na sua data (juros primeiro, art. 354 CC), e a multa e os honorários de 10% incidem sobre o saldo restante atualizado até hoje (correção + juros), conforme o critério do escritório. Isso equivale a apurar a diferença na data do depósito e atualizá-la até hoje.
+- **Quebra de acordo:** "Parcial" era tratado como "Não" (multa sobre o total). Agora segue o mesmo critério.
+- **Painel:** no cálculo com bloqueios, os honorários do art. 523 eram contados como crédito do cliente, e não como honorários.
+
+### Alterado
+- Novo campo **"Data do Pagamento Parcial (523)"**, obrigatório quando o pagamento foi "Parcial". O valor e a data só ficam editáveis com "Parcial" selecionado.
+- Sem pagamento parcial, o total dos laudos é idêntico ao da v4.6.6 (168 cenários comparados).
+
+ - 2026-12-03
 
 ### Corrigido
 - **Quebra de acordo com bloqueios/depósitos:** os valores lançados na Aba 4 eram ignorados nas modalidades 1 e 2 e não apareciam no laudo (defeito antigo, anterior à v4.6.4). Agora a dívida (saldo + multa e honorários contratuais + custas + art. 523) é consolidada na data do 1º bloqueio. Cada bloqueio é imputado primeiro nos juros e depois no capital (art. 354 do CC), e o saldo restante é atualizado pela regra do acordo até hoje. Custas e parcelas posteriores ao 1º bloqueio entram na data em que ocorreram. Bloqueio maior que a dívida aparece como excesso a restituir. Bloqueio anterior à data do inadimplemento gera erro: deve ser lançado como parcela paga.
