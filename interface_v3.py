@@ -1456,28 +1456,43 @@ class NashDataEntryGUI:
         pasta = analytics_nash.obter_pasta_rede()
         if pasta is None:
             self.lbl_rede.config(text="⚠ Pasta de rede não configurada", fg="#FCD34D")
+        elif not pasta.is_dir():
+            self.lbl_rede.config(text="⚠ Pasta de rede inacessível", fg="#FCA5A5")
         else:
-            self.lbl_rede.config(text="● Rede configurada", fg="#86EFAC")
+            self.lbl_rede.config(text="● Rede conectada", fg="#86EFAC")
 
     def configurar_pasta_rede(self):
-        """Permite escolher, uma vez por máquina, a pasta compartilhada que recebe os registros."""
+        """Permite escolher, uma vez por máquina, a pasta compartilhada que recebe os registros.
+
+        No campo "Seleção" da janela também é possível colar \\\\servidor\\pasta ou o endereço
+        smb://... copiado do gerenciador de arquivos.
+        """
         atual = analytics_nash.obter_pasta_rede()
-        pasta = filedialog.askdirectory(
+        inicial = atual if (atual and atual.is_dir()) else None
+        if inicial is None and analytics_nash.PASTA_GVFS_LINUX and analytics_nash.PASTA_GVFS_LINUX.is_dir():
+            inicial = analytics_nash.PASTA_GVFS_LINUX  # Linux: compartilhamentos abertos no Nautilus
+        escolha = filedialog.askdirectory(
             title="Escolha a pasta compartilhada do escritório para os registros do Nash",
-            initialdir=str(atual) if atual else None
+            initialdir=str(inicial or Path.home()),
+            mustexist=False
         )
-        if not pasta:
+        if not escolha:
+            return
+        pasta = analytics_nash.normalizar_caminho_rede(escolha)
+        erro = analytics_nash.validar_pasta_rede(pasta)
+        if erro:
+            messagebox.showerror("Pasta de Rede", f"{erro}\n\nNada foi alterado. Confira se a pasta está conectada e tente de novo.")
             return
         try:
             analytics_nash.salvar_pasta_rede(pasta)
-            copiados = analytics_nash.sincronizar_com_rede(getpass.getuser(), Path(pasta))
+            copiados = analytics_nash.sincronizar_com_rede(getpass.getuser(), pasta)
         except Exception as e:
             messagebox.showerror("Pasta de Rede", f"Não foi possível usar a pasta escolhida:\n{e}")
             return
         self._atualizar_status_rede()
         if hasattr(self, "tree_analytics"):
             self.carregar_dados_analytics()
-        messagebox.showinfo("Pasta de Rede", f"Pasta configurada.\n{copiados} registro(s) enviado(s) agora.")
+        messagebox.showinfo("Pasta de Rede", f"Pasta configurada:\n{pasta}\n\n{copiados} registro(s) enviado(s) agora.")
 
     def salvar_e_gerar(self):
         try:

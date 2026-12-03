@@ -10,7 +10,7 @@ import subprocess
 import re
 from pathlib import Path
 
-__version__ = "4.6.4"
+__version__ = "4.6.5"
 
 # --- VARIÁVEIS GLOBAIS PARA LAZY LOADING ---
 pd = None

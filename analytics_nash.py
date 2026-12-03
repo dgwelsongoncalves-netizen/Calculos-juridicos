@@ -19,6 +19,8 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sys
+from urllib.parse import unquote, urlparse
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -40,6 +42,46 @@ ARQUIVO_CONTROLE_ENVIO = PASTA_LOCAL / ".enviados_rede.txt"
 
 log = logging.getLogger("nash.analytics")
 
+# No Linux (GNOME), compartilhamentos SMB abertos pelo gerenciador de arquivos ficam montados aqui.
+PASTA_GVFS_LINUX = Path(f"/run/user/{os.getuid()}/gvfs") if hasattr(os, "getuid") else None
+ARQUIVO_TESTE_ESCRITA = ".nash_teste_escrita"
+
+
+def normalizar_caminho_rede(texto: str) -> Path:
+    """Converte o que o usuário colou num caminho que o Python consegue abrir.
+
+    Aceita caminho comum, \\\\servidor\\pasta (Windows) e endereços smb:// ou file:// copiados do
+    gerenciador de arquivos. Um endereço smb:// vira \\\\servidor\\compartilhamento\\... no Windows
+    e o ponto de montagem do GVFS no Linux (/run/user/<uid>/gvfs/smb-share:server=...,share=...).
+    """
+    texto = texto.strip().strip('"')
+    if texto.lower().startswith("file:"):
+        return Path(unquote(urlparse(texto).path))
+    if not texto.lower().startswith("smb:"):
+        return Path(texto)
+    # "smb://servidor/share/a%20b" (ou "smb:/servidor/..." com uma barra só)
+    partes = [unquote(p) for p in texto[4:].lstrip("/").split("/") if p]
+    if len(partes) < 2:
+        return Path(texto)
+    servidor, compartilhamento, resto = partes[0], partes[1], partes[2:]
+    if sys.platform.startswith("win"):
+        return Path(f"\\\\{servidor}\\{compartilhamento}", *resto)
+    base = PASTA_GVFS_LINUX or Path("/run/user/1000/gvfs")
+    return base.joinpath(f"smb-share:server={servidor.lower()},share={compartilhamento.lower()}", *resto)
+
+
+def validar_pasta_rede(pasta: Path) -> str | None:
+    """Confere se a pasta existe e aceita gravação. Retorna a mensagem de erro, ou None se estiver ok."""
+    if not pasta.is_dir():
+        return f"A pasta não foi encontrada ou não está conectada:\n{pasta}"
+    teste = pasta / ARQUIVO_TESTE_ESCRITA
+    try:
+        teste.write_text("ok", encoding="utf-8")
+        teste.unlink()
+    except OSError as erro:
+        return f"Sem permissão para gravar na pasta:\n{pasta}\n({erro})"
+    return None
+
 
 def obter_pasta_rede() -> Path | None:
     """Retorna a pasta de rede configurada nesta máquina, ou None se não houver."""
@@ -49,7 +91,7 @@ def obter_pasta_rede() -> Path | None:
             valor = str(json.loads(ARQUIVO_CONFIG.read_text(encoding="utf-8")).get(CHAVE_CONFIG_PASTA_REDE, "")).strip()
         except (OSError, ValueError) as erro:
             log.warning("evento=ler_config resultado=falha erro=%s", type(erro).__name__)
-    return Path(valor) if valor else None
+    return normalizar_caminho_rede(valor) if valor else None
 
 
 def salvar_pasta_rede(pasta: Path | str) -> None:

@@ -83,3 +83,34 @@ def test_exclusao_apaga_local_e_rede(ambiente):
     apagados = analytics_nash.excluir_registros(lambda d: d.get("processo") == REGISTRO["processo"], rede)
     assert apagados == 2
     assert analytics_nash.listar_arquivos_registro(rede) == []
+
+
+def test_normaliza_endereco_smb_copiado_do_nautilus(monkeypatch, tmp_path):
+    # Caso real: o Nautilus exibe "smb:/servidor/share/Pasta%20Com%20Espaco" (uma barra só).
+    monkeypatch.setattr(analytics_nash.sys, "platform", "linux")
+    monkeypatch.setattr(analytics_nash, "PASTA_GVFS_LINUX", tmp_path / "gvfs")
+    caminho = analytics_nash.normalizar_caminho_rede("smb:/Servidor.local/Arquivos/Calculadora%20Nash/NASH%20ANALYTICS")
+    assert caminho == tmp_path / "gvfs" / "smb-share:server=servidor.local,share=arquivos" / "Calculadora Nash" / "NASH ANALYTICS"
+
+
+def test_normaliza_smb_no_windows_vira_unc(monkeypatch):
+    monkeypatch.setattr(analytics_nash.sys, "platform", "win32")
+    caminho = analytics_nash.normalizar_caminho_rede("smb://servidor.local/arquivos/Calculadora%20Nash")
+    assert str(caminho).replace("/", "\\") == "\\\\servidor.local\\arquivos\\Calculadora Nash"
+
+
+def test_caminho_comum_nao_muda(tmp_path):
+    assert analytics_nash.normalizar_caminho_rede(f'  "{tmp_path}"  ') == tmp_path
+
+
+def test_validacao_recusa_pasta_inexistente_e_aceita_gravavel(tmp_path):
+    assert analytics_nash.validar_pasta_rede(tmp_path / "nao_existe") is not None
+    assert analytics_nash.validar_pasta_rede(tmp_path) is None
+    assert not (tmp_path / analytics_nash.ARQUIVO_TESTE_ESCRITA).exists()  # arquivo de teste removido
+
+
+def test_config_antiga_com_endereco_smb_e_corrigida_na_leitura(ambiente, monkeypatch, tmp_path):
+    monkeypatch.setattr(analytics_nash.sys, "platform", "linux")
+    monkeypatch.setattr(analytics_nash, "PASTA_GVFS_LINUX", tmp_path / "gvfs")
+    analytics_nash.salvar_pasta_rede("smb:/servidor.local/arquivos/NASH%20ANALYTICS")
+    assert analytics_nash.obter_pasta_rede() == tmp_path / "gvfs" / "smb-share:server=servidor.local,share=arquivos" / "NASH ANALYTICS"

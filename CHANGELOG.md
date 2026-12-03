@@ -1,5 +1,11 @@
 # Changelog
 
+## [4.6.5] - 2026-12-03
+
+### Corrigido
+- **Pasta de rede:** o endereço `smb://...` copiado do gerenciador de arquivos era salvo como caminho e a pasta ficava inacessível, mas a tela dizia "configurada". Agora o endereço é convertido (`\\servidor\pasta` no Windows; montagem GVFS no Linux), e a gravação é testada antes de salvar. Configurações antigas com `smb:` são corrigidas ao abrir o programa.
+- O aviso no topo da janela distingue "Rede conectada" de "Pasta de rede inacessível".
+
 ## [4.6.4] - 2026-12-03
 
 ### Corrigido
