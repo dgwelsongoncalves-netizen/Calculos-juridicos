@@ -48,6 +48,16 @@ Para atualizar um cálculo antigo, clique em **"📂 Importar Planilha Antiga"**
 
 ---
 
+## 📊 Painel Gerencial e Pasta de Rede (v4.6.4)
+
+Cada cálculo concluído gera um registro (JSON) com os totais: créditos, custas a recuperar, custas irrecuperáveis por justiça gratuita, honorários e êxito. O painel "Dashboard (Admin)" consolida os registros de todas as máquinas.
+
+**Configuração (uma vez por máquina):** clique em **🗂️ Pasta de Rede** no topo da janela e escolha a pasta compartilhada do escritório. A escolha fica em `~/.nash/config.json`. Também é possível definir a variável de ambiente `NASH_PASTA_ANALYTICS`, que tem prioridade sobre o arquivo.
+
+**Funcionamento:** o registro é gravado em `~/.nash_analytics` (cópia local) e copiado para `<pasta de rede>/<usuário>/`. Se a rede estiver fora do ar, a cópia é feita na próxima abertura do programa. Um registro apagado pelo administrador na rede não é reenviado.
+
+**Dados tratados (LGPD):** número do processo, usuário da máquina, tipo de ação, base e percentual de honorários e valores agregados. Nomes de cliente e de parte adversa **não** são gravados; registros antigos que os continham são regravados sem esses campos ao serem enviados à rede. A finalidade é a gestão financeira interna do escritório. **Prazo de retenção: a definir** (pendente).
+
 ## 💻 Instruções para Desenvolvedores e Equipe Técnica
 
 ### Instalação de Dependências
