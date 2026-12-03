@@ -10,7 +10,7 @@ import subprocess
 import re
 from pathlib import Path
 
-__version__ = "4.6.3" 
+__version__ = "4.6.4"
 
 # --- VARIÁVEIS GLOBAIS PARA LAZY LOADING ---
 pd = None
@@ -208,7 +208,11 @@ def calc_selic_leinova(df_bcb, data_cm, data_juros, data_calculo):
     d_jur_m = pd.to_datetime(f"{data_juros.year}-{data_juros.month:02d}-01") if pd.notna(data_juros) else pd.NaT
     f_cm_1 = 1.0
     if pd.notna(d_jur_m) and data_cm_mes < d_jur_m:
-        f_cm_1 = (1 + df_bcb['IPCA'].loc[(df_bcb['IPCA'].index >= data_cm_mes) & (df_bcb['IPCA'].index < d_jur_m), 'IPCA']).prod()
+        # A fase 1 termina em 08/2024. Se os juros só começam depois do corte, o IPCA desta fase
+        # vai apenas até 08/2024; os meses seguintes já são cobertos pelo IPCA da fase 2 (f_cm_2).
+        # Sem esse limite, o IPCA de 09/2024 até o início dos juros era contado duas vezes.
+        fim_ipca_fase1 = min(d_jur_m, corte_mes + pd.DateOffset(months=1))
+        f_cm_1 = (1 + df_bcb['IPCA'].loc[(df_bcb['IPCA'].index >= data_cm_mes) & (df_bcb['IPCA'].index < fim_ipca_fase1), 'IPCA']).prod()
         f_cm_1 *= (1 + df_bcb['SELIC'].loc[(df_bcb['SELIC'].index >= d_jur_m) & (df_bcb['SELIC'].index <= corte_mes), 'SELIC']).prod()
     else:
         f_cm_1 = (1 + df_bcb['SELIC'].loc[(df_bcb['SELIC'].index >= data_cm_mes) & (df_bcb['SELIC'].index <= corte_mes), 'SELIC']).prod()
@@ -279,6 +283,41 @@ def calc_tjmg_taxalegal_retroativa(df_tjmg, df_bcb, data_cm, data_juros, data_ca
         juros_acumulados = df_periodo['TAXA_LEGAL_RETROATIVA'].sum()
     return f_cm_total, juros_acumulados
 
+# Regras cuja correção monetária segue a tabela da CGJ/TJMG até a entrada em vigor da Lei 14.905/24.
+REGRAS_TJMG_ATE_LEI_NOVA = ('R3', 'R4', 'R7')
+DATA_CORTE_LEI_14905 = "2024-08-30"  # Lei 14.905/2024: novos arts. 389 e 406 do CC (IPCA + taxa legal)
+
+def fator_correcao_monetaria_pura(regra, df_tjmg, df_bcb, data_inicio, data_fim, is_fazenda=False):
+    """Retorna somente o fator de correção monetária entre duas datas, sem juros de mora.
+
+    Usado quando a base de cálculo deve ser apenas "atualizada" (por exemplo, honorários
+    sobre o valor da causa, art. 85, §2º, do CPC). As funções calc_* devolvem, em algumas
+    regras, a Selic dentro do fator de correção; como a Selic embute juros, elas não servem
+    para esse fim.
+
+    Índices de correção pura por regra:
+    - R1: tabela da CGJ/TJMG em todo o período;
+    - R3, R4, R7: tabela da CGJ/TJMG até 08/2024 e IPCA a partir de 09/2024
+      (art. 389, parágrafo único, do CC, com a redação da Lei 14.905/24);
+    - R2, R5, R6: IPCA em todo o período (mesmo índice que calc_selic_pura usa para o
+      período anterior ao início dos juros);
+    - Fazenda Pública: IPCA-E até 11/2021 e Selic a partir de 12/2021. Desde a EC 113/2021
+      (art. 3º), a Selic é o índice único de correção e mora contra a Fazenda e não há
+      como separar os dois componentes.
+    """
+    if is_fazenda:
+        return calc_fazenda_publica(df_bcb, data_inicio, pd.NaT, data_fim)[0]
+    if regra == 'R1':
+        return obter_fator_tjmg(df_tjmg, data_inicio, data_fim)
+    corte = pd.to_datetime(DATA_CORTE_LEI_14905)
+    if regra in REGRAS_TJMG_ATE_LEI_NOVA and data_inicio < corte:
+        fator_tjmg = obter_fator_tjmg(df_tjmg, data_inicio, min(data_fim, corte))
+        if data_fim <= corte:
+            return fator_tjmg
+        primeiro_mes_ipca = pd.to_datetime("2024-09-01")
+        return fator_tjmg * calc_leinova_pura(df_bcb, primeiro_mes_ipca, pd.NaT, data_fim)[0]
+    return calc_leinova_pura(df_bcb, data_inicio, pd.NaT, data_fim)[0]
+
 # --- 4. EXPORTAÇÃO PARA PDF ---
 def converter_para_pdf(caminho_xlsx):
     caminho_xlsx = Path(caminho_xlsx)
@@ -342,10 +381,21 @@ def limpar_moeda_estrito(val, onde):
     except ValueError: raise EntradaInvalidaError(f"{onde}: não foi possível ler '{val}' como valor em reais.")
 
 def parse_percent(val):
+    """Converte um percentual em fração (10% -> 0.10).
+
+    Texto (o que a interface grava, como "10", "10%" ou "0,5%") é sempre lido em pontos
+    percentuais. Número vindo de célula do Excel em formato de porcentagem chega como fração
+    (20% -> 0.2); por isso, número menor ou igual a 1 é tratado como fração.
+    Valor ilegível gera erro em vez de virar 100% em silêncio.
+    """
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        num = float(val)
+        return num if num <= 1 else num / 100.0
+    texto = str(val).replace('%', '').replace(',', '.').strip()
     try:
-        num = float(str(val).replace('%', '').replace(',', '.').strip())
-        return num / 100.0 if num > 1 else num
-    except: return 1.0
+        return float(texto) / 100.0
+    except ValueError:
+        raise EntradaInvalidaError(f"Percentual inválido: '{val}'. Use um número, como 10 ou 10%.")
 
 # --- MÓDULO ANALÍTICO (VIABILIDADE FINANCEIRA) ---
 def analisar_viabilidade_financeira(df_danos, df_custas, jg_adversa=False):
@@ -665,6 +715,13 @@ def executar_nash(caminho_entrada, arquivo_saida):
     base_hon = str(get_param('Base Honorários', 'CONDENAÇÃO')).strip().upper()
     prop_hon, prop_custas = parse_percent(get_param('Proporção Honorários (%)', 100)), parse_percent(get_param('Proporção Custas (%)', 100))
 
+    # Honorários sobre o valor da causa exigem o valor e a data de propositura (termo inicial da
+    # correção). Antes, sem esses dados o motor passava em silêncio para "% sobre a condenação"
+    # (que inclui juros), e o laudo continuava indicando "Valor da Causa" como base.
+    hon_sobre_valor_causa = base_hon == 'VALOR DA CAUSA'
+    if hon_sobre_valor_causa and (valor_causa <= 0 or pd.isna(data_propositura)):
+        raise EntradaInvalidaError("A base dos honorários é 'VALOR DA CAUSA', mas o 'Valor Causa Original' ou a 'Data Propositura' não foi preenchido.")
+
     df_danos = pd.read_excel(xls, sheet_name='Danos').dropna(subset=['Descrição'], how='any')
     df_danos['Valor Histórico'] = pd.Series([limpar_moeda_estrito(x, f"Aba 'Danos', linha {int(i)+2}, 'Valor Histórico'") for i, x in df_danos['Valor Histórico'].items()], index=df_danos.index, dtype=float)
     if 'Valor Pedido Inicial' not in df_danos.columns: df_danos['Valor Pedido Inicial'] = 0.0
@@ -683,6 +740,16 @@ def executar_nash(caminho_entrada, arquivo_saida):
     if not sem_data.empty:
         raise EntradaInvalidaError(f"Aba 'Danos', linha {int(sem_data.index[0]) + 2} ('{sem_data.iloc[0]['Descrição']}'): há Valor Histórico mas a Data Desembolso está em branco.")
     
+    # O termo inicial dos juros escolhido precisa ter a data correspondente preenchida.
+    # (salvo se todos os itens tiverem 'Data Juros' própria). Antes, a data em branco fazia o motor calcular sem juros, sem avisar.
+    termo_juros_datas = {'PROPOSITURA': ('Data Propositura', data_propositura), 'CITA': ('Data da Citação', data_citacao),
+                         'EVENTO': ('Data do Evento', data_evento), 'TRÂNSITO': ('Data do Trânsito', data_transito_c),
+                         'TRANSITO': ('Data do Trânsito', data_transito_c)}
+    itens_sem_data_juros = df_danos[(df_danos['Valor Histórico'] > 0) & df_danos['Data Juros'].isna()]
+    for chave_termo, (campo_termo, data_termo) in termo_juros_datas.items():
+        if chave_termo in termo_juros_raw and pd.isna(data_termo) and not itens_sem_data_juros.empty:
+            raise EntradaInvalidaError(f"O termo inicial dos juros é '{termo_juros_raw.title()}', mas o campo '{campo_termo}' está em branco.")
+
     df_custas = pd.read_excel(xls, sheet_name='Custas').dropna(subset=['Data Desembolso', 'Valor Histórico'], how='all')
     df_custas = df_custas[~df_custas['Descrição'].astype(str).str.contains(r'\[SUNK\]', case=False, na=False)]
     df_custas['Valor Histórico'] = pd.Series([limpar_moeda_estrito(x, f"Aba 'Custas', linha {int(i)+2}, 'Valor Histórico'") for i, x in df_custas['Valor Histórico'].items()], index=df_custas.index, dtype=float)
@@ -696,10 +763,8 @@ def executar_nash(caminho_entrada, arquivo_saida):
     df_custas['Fator Juros'] = 0.0
 
     proporcao_custas, nivel_alerta_custas, msg_alerta_custas = analisar_viabilidade_financeira(df_danos, df_custas, jg_adversa)
-    if nivel_alerta_custas in ["ALERTA", "CRITICO"]:
-        gerar_relatorio_viabilidade(processo, atuacao, jg_adversa, proporcao_custas, nivel_alerta_custas, df_danos, df_custas, arquivo_saida)
-    
-    datas = pd.concat([df_danos['Data Desembolso'], df_custas['Data Desembolso'], pd.Series([data_citacao, data_evento, data_propositura])]).dropna()
+
+    datas =pd.concat([df_danos['Data Desembolso'], df_custas['Data Desembolso'], pd.Series([data_citacao, data_evento, data_propositura])]).dropna()
     df_bcb = carregar_taxas_bcb(datas.min() if not datas.empty else pd.NaT)
     data_transicao = pd.to_datetime('2024-08-30')
     
@@ -832,6 +897,17 @@ def executar_nash(caminho_entrada, arquivo_saida):
         df_custas.at[idx, 'Fator Juros'] = f_jur
         df_custas.at[idx, 'Desc_Regra'] = f"{nome_base_regra} (Trânsito)" if transito_valido_custas else f"{nome_base_regra} (S/ Juros)"
 
+    # O relatório de viabilidade só pode ser gerado depois da atualização de danos e custas.
+    # Antes era gerado antes desses cálculos, e a coluna "Valor Atualizado (Hoje)" saía zerada.
+    if nivel_alerta_custas in ["ALERTA", "CRITICO"]:
+        gerar_relatorio_viabilidade(processo, atuacao, jg_adversa, proporcao_custas, nivel_alerta_custas, df_danos, df_custas, arquivo_saida)
+
+    def honorarios_sobre_valor_causa(data_fim):
+        """Honorários sobre o valor da causa corrigido (só correção, sem juros), antes do rateio."""
+        f_cm_hon = fator_correcao_monetaria_pura(regra_predominante, tabela_tjmg, df_bcb, data_propositura, data_fim, is_fazenda)
+        logging.info(f"[HONORARIOS] base=VALOR DA CAUSA regra={'FAZENDA' if is_fazenda else regra_predominante} fator_cm={f_cm_hon:.7f} percentual={hon_perc:.4f}")
+        return (valor_causa * f_cm_hon) * hon_perc
+
     df_deducoes = pd.DataFrame(); tem_deducao = False
     if 'Deducoes' in xls.sheet_names:
         df_ded = pd.read_excel(xls, sheet_name='Deducoes')
@@ -865,9 +941,8 @@ def executar_nash(caminho_entrada, arquivo_saida):
         subtotal_juros = total_juros_danos + total_juros_custas
         
         hon_calc_princ, hon_calc_juros = 0.0, 0.0
-        if base_hon == 'VALOR DA CAUSA' and valor_causa > 0 and pd.notna(data_propositura):
-            f_cm_hon, _ = get_fator_calculo(regra_predominante, data_propositura, pd.NaT, data_calculo)
-            hon_calc_princ = (valor_causa * f_cm_hon) * hon_perc
+        if hon_sobre_valor_causa:
+            hon_calc_princ = honorarios_sobre_valor_causa(data_calculo)
         elif hon_fixo > 0 and pd.notna(data_sentenca):
             f_cm_hon, f_jur_hon = get_fator_calculo(regra_predominante, data_sentenca, data_transito_c if teve_transito else pd.NaT, data_calculo)
             hon_calc_princ = hon_fixo * f_cm_hon; hon_calc_juros = hon_calc_princ * f_jur_hon
@@ -936,9 +1011,8 @@ def executar_nash(caminho_entrada, arquivo_saida):
         historico_cg.append((data_corte, "Atualização até 1º Bloqueio", P_tot(), J_tot(), 0.0, P_tot()+J_tot()))
 
         hon_suc_princ, hon_suc_jur = 0.0, 0.0
-        if base_hon == 'VALOR DA CAUSA' and valor_causa > 0 and pd.notna(data_propositura) and not jg_adversa:
-            f_cm_hon, _ = get_fator_calculo(regra_predominante, data_propositura, pd.NaT, data_corte)
-            hon_suc_princ = ((valor_causa * f_cm_hon) * hon_perc) * prop_hon
+        if hon_sobre_valor_causa and not jg_adversa:
+            hon_suc_princ = honorarios_sobre_valor_causa(data_corte) * prop_hon
         elif hon_fixo > 0 and pd.notna(data_sentenca) and not jg_adversa:
             f_cm, f_jur = get_fator_calculo(regra_predominante, data_sentenca, data_transito_c if teve_transito else pd.NaT, data_corte)
             hon_suc_princ = (hon_fixo * f_cm) * prop_hon
@@ -1306,7 +1380,7 @@ def gerar_laudo_excel(processo, teve_transito, jg, df_danos, df_custas, subtotal
     ws['A4'] = "Processo:"; ws['B4'] = processo
     ws['A5'] = "Termo Juros (Danos):"; ws['B5'] = termo_juros_raw.title()
     ws['A6'] = "Justiça Gratuita (Adversa):"; ws['B6'] = "DEFERIDA (Custas Inexigíveis)" if jg else "NÃO REQUERIDA / INDEFERIDA"
-    ws['D4'] = "Base Honorários:"; ws['E4'] = base_hon.title()
+    ws['D4'] = "Base Honorários:"; ws['E4'] = "Valor da Causa (só correção, sem juros)" if base_hon == 'VALOR DA CAUSA' else base_hon.title()
     
     linha_cab = 5
     if prop_hon < 1.0: ws[f'D{linha_cab}'] = "Proporção Hon.:"; ws[f'E{linha_cab}'] = f"{prop_hon*100:.2f}%"; linha_cab += 1
