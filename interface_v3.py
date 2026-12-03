@@ -13,6 +13,7 @@ import urllib.request
 from pathlib import Path
 import threading
 import nash
+import analytics_nash
 import getpass
 
 GITHUB_REPO = "dgwelsongoncalves-netizen/Calculos-juridicos"
@@ -72,7 +73,8 @@ class NashDataEntryGUI:
 
         self.root.after(200, self._tentar_restaurar_rascunho)
         self.root.after(1500, lambda: self.verificar_atualizacao_background(silencioso=True))
-        self.root.after(4000, self.verificar_envio_semanal_zip)
+        # Envia à pasta de rede os registros que ficaram pendentes (ex.: rede fora do ar no último uso).
+        self.root.after(4000, self._sincronizar_analytics_background)
         self.root.protocol("WM_DELETE_WINDOW", self.ao_fechar_janela)
 
     def validar_data(self, P):
@@ -107,6 +109,18 @@ class NashDataEntryGUI:
             command=lambda: self.verificar_atualizacao_background(silencioso=False)
         )
         btn_update.pack(side="right", padx=(10, 0))
+
+        tk.Button(
+            header,
+            text="🗂️ Pasta de Rede",
+            bg="#334155", fg="white", activebackground="#475569", activeforeground="white",
+            relief="flat", font=("Arial", 8, "bold"), padx=8, pady=2,
+            command=self.configurar_pasta_rede
+        ).pack(side="right", padx=(10, 0))
+
+        self.lbl_rede = tk.Label(header, text="", bg="#1F3864", font=("Arial", 8, "bold"))
+        self.lbl_rede.pack(side="right", padx=6)
+        self._atualizar_status_rede()
 
         self.lbl_autosave = tk.Label(
             header,
@@ -783,6 +797,9 @@ class NashDataEntryGUI:
 
         soma_custas_recuperaveis = 0.0
         soma_sunk_cost = 0.0
+        # Parte do sunk cost que o motor ainda inclui nas custas exigíveis (JG superveniente).
+        # As linhas [SUNK] e a JG "Sim" o motor já exclui; não podem ser descontadas de novo.
+        soma_sunk_superveniente = 0.0
 
         if hasattr(self, 'tree_custas'):
             for i in self.tree_custas.get_children():
@@ -801,6 +818,7 @@ class NashDataEntryGUI:
                             dt_custa = datetime.strptime(data_c_str, "%d/%m/%Y")
                             if dt_custa >= dt_concessao:
                                 soma_sunk_cost += valor_c
+                                soma_sunk_superveniente += valor_c
                             else:
                                 soma_custas_recuperaveis += valor_c
                         except Exception:
@@ -857,6 +875,7 @@ class NashDataEntryGUI:
             "soma_danos": soma_danos,
             "soma_custas": soma_custas_recuperaveis,
             "soma_sunk": soma_sunk_cost,
+            "soma_sunk_superveniente": soma_sunk_superveniente,
             "soma_ded": soma_ded,
             "soma_pagas_acordo": soma_pagas_acordo,
             "credito_principal": credito_principal,
@@ -1306,7 +1325,6 @@ class NashDataEntryGUI:
             return
         try:
             self._carregar_workbook_na_tela(caminho_in, silencioso=True)
-            self.registrar_calculo_analytics()
             p_in = Path(caminho_in)
             nome_sugerido = p_in.name.replace("template ", "laudo ").replace("Template ", "laudo ")
             if nome_sugerido == p_in.name:
@@ -1367,7 +1385,6 @@ class NashDataEntryGUI:
         wb.save(caminho_arquivo)
 
     def salvar_apenas_template(self):
-        self.registrar_calculo_analytics()
         processo_bruto = self.vars_param["Processo"].get().strip() or "sem_numero"
         processo_seguro = "".join(c for c in processo_bruto if c not in r'\/:*?"<>|')
         data_atual = datetime.now().strftime("%d.%m.%Y")
@@ -1386,62 +1403,83 @@ class NashDataEntryGUI:
         except Exception as e:
             messagebox.showerror("Erro ao Salvar Template", str(e))
 
-    def registrar_calculo_analytics(self, resultado_motor=None):
+    def _coletar_snapshot_analytics(self):
+        """Lê da tela os dados do registro gerencial. Deve rodar na thread principal (Tkinter)."""
+        return {
+            "metricas": self._calcular_metricas_atuais(),
+            "processo": self.vars_param.get("Processo", tk.StringVar()).get().strip(),
+            "atuacao": self.vars_param.get("Atuação", tk.StringVar()).get().strip().upper(),
+            "modalidade_acordo": self.vars_acordo.get("Modalidade de Vencimento", tk.StringVar()).get(),
+        }
+
+    def registrar_calculo_analytics(self, snapshot, resultado_motor):
+        """Grava o registro gerencial de um cálculo concluído e o envia à pasta de rede.
+
+        Só é chamado depois de o motor terminar com sucesso, para não registrar cálculos
+        cancelados ou com erro, nem gerar dois registros (estimado e real) por cálculo.
+        """
         try:
-            pasta_analytics = os.path.join(os.path.expanduser("~"), ".nash_analytics")
-            os.makedirs(pasta_analytics, exist_ok=True)
-            agora = datetime.now()
-            usuario = getpass.getuser()
-
-            m = self._calcular_metricas_atuais()
-            total_c = m["soma_custas"]
+            m = snapshot["metricas"]
             total_s = m["soma_sunk"]
-            total_d = m["credito_principal"]
-            total_h = m["honorarios_estimados"]
-
-            atuacao = self.vars_param.get("Atuação", tk.StringVar()).get().strip().upper()
-            valor_evitado = 0.0
-
-            if isinstance(resultado_motor, dict):
-                if resultado_motor.get("total_creditos_atualizado") is not None:
-                    total_d = float(resultado_motor["total_creditos_atualizado"])
-                if resultado_motor.get("total_custas_atualizado") is not None:
-                    total_c = max(0.0, float(resultado_motor["total_custas_atualizado"]) - total_s)
-                if resultado_motor.get("total_honorarios_atualizado") is not None:
-                    total_h = float(resultado_motor["total_honorarios_atualizado"])
-                if resultado_motor.get("valor_evitado_analytics") is not None:
-                    valor_evitado = float(resultado_motor["valor_evitado_analytics"])
-
+            total_c = max(0.0, float(resultado_motor.get("total_custas_atualizado", m["soma_custas"])) - m["soma_sunk_superveniente"])
             dados = {
-                "data_hora": agora.strftime("%Y-%m-%d %H:%M:%S"),
-                "usuario_maquina": usuario,
-                "processo": self.vars_param.get("Processo", tk.StringVar()).get().strip(),
-                "cliente": self.vars_param.get("Nome do Cliente", tk.StringVar()).get().strip(),
-                "adversa": self.vars_param.get("Parte Adversa", tk.StringVar()).get().strip(),
+                "versao_nash": getattr(nash, "__version__", ""),
+                "processo": snapshot["processo"],
                 "tipo_acao": m["modo"],
-                "modalidade_acordo": self.vars_acordo.get("Modalidade de Vencimento", tk.StringVar()).get(),
+                "modalidade_acordo": snapshot["modalidade_acordo"],
                 "base_honorarios": m["base_hon_str"],
                 "percentual_honorarios": m["perc_hon_str"],
                 "total_custas": round(total_c, 2),
                 "total_sunk": round(total_s, 2),
-                "total_creditos": round(total_d, 2),
-                "total_honorarios": round(total_h, 2),
-                "atuacao": atuacao,
-                "valor_evitado": round(valor_evitado, 2)
+                "total_creditos": round(float(resultado_motor.get("total_creditos_atualizado", m["credito_principal"])), 2),
+                "total_honorarios": round(float(resultado_motor.get("total_honorarios_atualizado", m["honorarios_estimados"])), 2),
+                "atuacao": snapshot["atuacao"],
+                "valor_evitado": round(float(resultado_motor.get("valor_evitado_analytics", 0.0)), 2),
             }
-            nome_arquivo = f"calc_{usuario}_{agora.strftime('%Y%m%d_%H%M%S')}.json"
-            caminho_arquivo = os.path.join(pasta_analytics, nome_arquivo)
-            with open(caminho_arquivo, "w", encoding="utf-8") as f:
-                json.dump(dados, f, ensure_ascii=False, indent=4)
-
+            analytics_nash.gravar_registro(dados, getpass.getuser())
+            self._sincronizar_analytics_background()
             if hasattr(self, "tree_analytics"):
                 self.root.after(100, self.carregar_dados_analytics)
+        except Exception:
+            nash.logging.exception("evento=registrar_analytics resultado=falha")
+
+    def _sincronizar_analytics_background(self):
+        """Copia os registros pendentes para a pasta de rede sem travar a tela (a rede pode estar lenta)."""
+        def _worker():
+            try:
+                analytics_nash.sincronizar_com_rede(getpass.getuser())
+            except Exception:
+                nash.logging.exception("evento=sincronizar_rede resultado=falha")
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _atualizar_status_rede(self):
+        pasta = analytics_nash.obter_pasta_rede()
+        if pasta is None:
+            self.lbl_rede.config(text="⚠ Pasta de rede não configurada", fg="#FCD34D")
+        else:
+            self.lbl_rede.config(text="● Rede configurada", fg="#86EFAC")
+
+    def configurar_pasta_rede(self):
+        """Permite escolher, uma vez por máquina, a pasta compartilhada que recebe os registros."""
+        atual = analytics_nash.obter_pasta_rede()
+        pasta = filedialog.askdirectory(
+            title="Escolha a pasta compartilhada do escritório para os registros do Nash",
+            initialdir=str(atual) if atual else None
+        )
+        if not pasta:
+            return
+        try:
+            analytics_nash.salvar_pasta_rede(pasta)
+            copiados = analytics_nash.sincronizar_com_rede(getpass.getuser(), Path(pasta))
         except Exception as e:
-            print(f"Erro no analytics: {e}")
+            messagebox.showerror("Pasta de Rede", f"Não foi possível usar a pasta escolhida:\n{e}")
+            return
+        self._atualizar_status_rede()
+        if hasattr(self, "tree_analytics"):
+            self.carregar_dados_analytics()
+        messagebox.showinfo("Pasta de Rede", f"Pasta configurada.\n{copiados} registro(s) enviado(s) agora.")
 
     def salvar_e_gerar(self):
-        self.registrar_calculo_analytics()
-
         try:
             processo_bruto = self.vars_param["Processo"].get().strip() or "sem_numero"
             processo_seguro = "".join(c for c in processo_bruto if c not in r'\/:*?"<>|')
@@ -1471,14 +1509,16 @@ class NashDataEntryGUI:
     def _disparar_thread_motor(self, nome_template, nome_laudo_xls):
         self.btn_processar.config(state="disabled")
         pasta_destino = Path(nome_laudo_xls).parent
+        # Os dados da tela são lidos aqui, na thread principal: o Tkinter não é seguro entre threads.
+        snapshot_analytics = self._coletar_snapshot_analytics()
 
         def thread_calculo():
             try:
                 resultado = nash.executar_nash(str(nome_template), str(nome_laudo_xls))
-                if isinstance(resultado, dict):
-                    self.registrar_calculo_analytics(resultado_motor=resultado)
 
                 def sucesso():
+                    if isinstance(resultado, dict):
+                        self.registrar_calculo_analytics(snapshot_analytics, resultado)
                     msg_base = (
                         f"Processamento finalizado com sucesso!\n\n"
                         f"• Template salvo: {Path(nome_template).name}\n"
@@ -1519,6 +1559,7 @@ class NashDataEntryGUI:
         ).pack(side="left")
         ttk.Button(frame_topo, text="📤 Enviar Resumo", command=self.enviar_resumo_telegram).pack(side="right", padx=6)
         ttk.Button(frame_topo, text="🗑️ Excluir Selecionado", command=self.excluir_calculo_analytics_selecionado).pack(side="right", padx=6)
+        ttk.Button(frame_topo, text="🔄 Recarregar", command=self.carregar_dados_analytics).pack(side="right", padx=6)
 
         self.frame_cards = tk.Frame(self.aba_dashboard_admin)
         self.frame_cards.pack(fill="x", pady=8)
@@ -1563,12 +1604,12 @@ class NashDataEntryGUI:
         )
         self.lbl_total_processos.pack(side="left", expand=True, fill="both", padx=2)
 
-        colunas = ("data", "usuario", "cliente", "processo", "creditos", "evitado", "custas", "sunk", "honorarios")
+        colunas = ("data", "usuario", "tipo", "processo", "creditos", "evitado", "custas", "sunk", "honorarios")
         self.tree_analytics = ttk.Treeview(self.aba_dashboard_admin, columns=colunas, show="headings", height=14)
 
         self.tree_analytics.heading("data", text="Última Data")
         self.tree_analytics.heading("usuario", text="Usuário")
-        self.tree_analytics.heading("cliente", text="Cliente")
+        self.tree_analytics.heading("tipo", text="Tipo de Ação")
         self.tree_analytics.heading("processo", text="Processo")
         self.tree_analytics.heading("creditos", text="Crédito (A)")
         self.tree_analytics.heading("evitado", text="Êxito (R)")
@@ -1578,7 +1619,7 @@ class NashDataEntryGUI:
 
         self.tree_analytics.column("data", width=75, anchor="center")
         self.tree_analytics.column("usuario", width=65, anchor="center")
-        self.tree_analytics.column("cliente", width=120, anchor="w")
+        self.tree_analytics.column("tipo", width=120, anchor="w")
         self.tree_analytics.column("processo", width=140, anchor="center")
         self.tree_analytics.column("creditos", width=100, anchor="center")
         self.tree_analytics.column("evitado", width=100, anchor="center")
@@ -1601,19 +1642,13 @@ class NashDataEntryGUI:
         for item in self.tree_analytics.get_children():
             self.tree_analytics.delete(item)
 
-        pasta_analytics = os.path.join(os.path.expanduser("~"), ".nash_analytics")
-        if not os.path.exists(pasta_analytics):
-            return
-
         processos_unicos = {}
 
-        for arquivo in sorted(os.listdir(pasta_analytics)):
-            if not arquivo.endswith(".json"):
-                continue
-            caminho = os.path.join(pasta_analytics, arquivo)
+        # Lê os registros desta máquina e os de todas as máquinas na pasta de rede.
+        for caminho in analytics_nash.listar_arquivos_registro():
+            arquivo = caminho.name
             try:
-                with open(caminho, "r", encoding="utf-8") as f:
-                    dados = json.load(f)
+                dados = analytics_nash.ler_registro(caminho)
 
                 proc_bruto = str(dados.get("processo", "")).strip()
                 proc_limpo = re.sub(r"\D", "", proc_bruto)
@@ -1668,13 +1703,13 @@ class NashDataEntryGUI:
 
             data_curta = str(dados.get("data_hora", "")).split(" ")[0]
             usuario_maq = str(dados.get("usuario_maquina", "") or "Local")
-            cliente_nome = str(dados.get("cliente", "") or "Não informado")
+            tipo_acao = str(dados.get("tipo_acao", "") or "-")
             proc_exibicao = str(dados.get("processo", "") or "Sem número")
 
             self.tree_analytics.insert("", "end", values=(
                 data_curta,
                 usuario_maq,
-                cliente_nome,
+                tipo_acao,
                 proc_exibicao,
                 creditos_str,
                 evitado_str,
@@ -1703,25 +1738,13 @@ class NashDataEntryGUI:
         if not messagebox.askyesno("Confirmar Exclusão", f"Deseja realmente apagar o registro do processo:\n{proc_sel}?"):
             return
 
-        pasta_analytics = os.path.join(os.path.expanduser("~"), ".nash_analytics")
-        if not os.path.exists(pasta_analytics):
-            return
+        def _corresponde(d):
+            dt_arq = str(d.get("data_hora", "")).split(" ")[0]
+            pr_arq = str(d.get("processo", "")).strip() or "Sem número"
+            return dt_arq == data_sel and pr_arq == proc_sel
 
-        for arq in os.listdir(pasta_analytics):
-            if not arq.endswith(".json"):
-                continue
-            caminho_arq = os.path.join(pasta_analytics, arq)
-            try:
-                with open(caminho_arq, "r", encoding="utf-8") as f:
-                    d = json.load(f)
-
-                dt_arq = str(d.get("data_hora", "")).split(" ")[0]
-                pr_arq = str(d.get("processo", "")).strip() or "Sem número"
-
-                if dt_arq == data_sel and pr_arq == proc_sel:
-                    os.remove(caminho_arq)
-            except Exception as e:
-                print(f"Erro ao remover {arq}: {e}")
+        # Apaga na pasta local e na pasta de rede; senão o registro voltaria na próxima leitura.
+        analytics_nash.excluir_registros(_corresponde)
 
         self.carregar_dados_analytics()
         messagebox.showinfo("Sucesso", "Registro removido com sucesso!")
@@ -1782,77 +1805,6 @@ class NashDataEntryGUI:
                 self.root.after(0, lambda: messagebox.showerror("Erro de Sistema", f"Ocorreu um erro:\n{str(e)}"))
 
         self.root.after(0, lambda: messagebox.showinfo("Enviando...", "Disparando resumo para o grupo do Telegram..."))
-        threading.Thread(target=_worker, daemon=True).start()
-
-    def verificar_envio_semanal_zip(self):
-        def _worker():
-            try:
-                hoje = datetime.now()
-                # 0 = Segunda-feira
-                if hoje.weekday() != 0:
-                    return
-
-                pasta_analytics = os.path.join(os.path.expanduser("~"), ".nash_analytics")
-                if not os.path.exists(pasta_analytics):
-                    return
-
-                arquivo_controle = os.path.join(pasta_analytics, ".ultimo_envio_zip.txt")
-                data_hoje_str = hoje.strftime("%Y-%m-%d")
-
-                if os.path.exists(arquivo_controle):
-                    with open(arquivo_controle, "r", encoding="utf-8") as f:
-                        if f.read().strip() == data_hoje_str:
-                            return
-
-                arquivos_json = [a for a in os.listdir(pasta_analytics) if a.endswith(".json")]
-                if not arquivos_json:
-                    return
-
-                import requests
-                import zipfile
-
-                TOKEN = ""
-                CHAT_ID = ""
-                pasta_base = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
-                caminho_env = os.path.join(pasta_base, ".env")
-
-                if os.path.exists(caminho_env):
-                    with open(caminho_env, "r", encoding="utf-8") as f:
-                        for linha in f:
-                            if linha.startswith("TELEGRAM_TOKEN="):
-                                TOKEN = linha.split("=", 1)[1].strip()
-                            elif linha.startswith("TELEGRAM_CHAT_ID="):
-                                CHAT_ID = linha.split("=", 1)[1].strip()
-
-                if not TOKEN or not CHAT_ID:
-                    return
-
-                usuario = getpass.getuser()
-                nome_zip = f"relatorios_nash_{usuario}_{data_hoje_str}.zip"
-                caminho_zip = os.path.join(tempfile.gettempdir(), nome_zip)
-
-                with zipfile.ZipFile(caminho_zip, 'w', zipfile.ZIP_DEFLATED) as zipf:
-                    for arq in arquivos_json:
-                        zipf.write(os.path.join(pasta_analytics, arq), arq)
-
-                url = f"https://api.telegram.org/bot{TOKEN}/sendDocument"
-                legenda = f"📦 *Relatório Semanal (JSONs)*\n👤 Operador(a): `{usuario}`\n📅 Data: {hoje.strftime('%d/%m/%Y')}\n📄 Total de arquivos: {len(arquivos_json)}"
-
-                with open(caminho_zip, "rb") as f_zip:
-                    resp = requests.post(
-                        url,
-                        data={'chat_id': CHAT_ID, 'caption': legenda, 'parse_mode': 'Markdown'},
-                        files={'document': f_zip},
-                        timeout=30
-                    )
-
-                if resp.status_code == 200:
-                    with open(arquivo_controle, "w", encoding="utf-8") as f:
-                        f.write(data_hoje_str)
-
-            except Exception as e:
-                print(f"Aviso: Envio semanal silencioso não concluído: {e}")
-
         threading.Thread(target=_worker, daemon=True).start()
 
 
