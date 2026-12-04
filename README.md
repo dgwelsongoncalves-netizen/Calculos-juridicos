@@ -71,6 +71,8 @@ Para quando a cliente está no **polo ativo** e perde: improcedência (art. 487,
 
 Se a data do termo dos juros ainda não ocorreu, o cálculo sai só com correção, e o laudo diz isso. Esse cenário serve para avaliar se vale recorrer.
 
+**Cumprimento de sentença contra a cliente (v4.7.1):** se a parte adversa cobrar e a cliente não pagar em 15 dias, marque "Pagou em 15 dias" = Não (multa e honorários de 10%, art. 523, §1º, CPC) ou Parcial (informe valor e data; o pagamento é abatido na data, juros primeiro). "Cobrar Juros sobre Custas" vale, no modo 4, para as custas `[ADVERSA]`, pelo termo dos honorários.
+
 **Limitações conhecidas do modo 4:**
 - A majoração recursal só é aceita em percentual. Com honorários fixos, informe o valor já majorado.
 - Contra a Fazenda Pública, o teto verificado é o geral de 20%. As faixas do art. 85, §3º, CPC não são aplicadas automaticamente.

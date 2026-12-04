@@ -51,6 +51,11 @@ esse risco.
 - Custas da parte adversa a reembolsar (art. 82, §2º, CPC): marcadas com `[ADVERSA]` na Aba 3,
   na mesma convenção do `[SUNK]`.
 - Pretensão não acolhida: atualizada só como informação, fora do total. Não é desembolso.
+- Art. 523, §1º, CPC contra a cliente (v4.7.1): multa e honorários de 10% sobre o devido. No
+  pagamento parcial, o critério é o mesmo do modo 1 (v4.6.7): dívida apurada na data, valor pago
+  imputado primeiro nos juros (art. 354 CC), saldo atualizado até hoje com os fatores tomados a
+  partir da data do pagamento, como faz a conta gráfica do modo 1, sem contar o mês duas vezes.
+  O valor pago entra na perda como desembolso efetivo, corrigido como as custas da cliente.
 - Extinção parcial: os honorários usam a "Proporção Honorários (%)" como parcela do valor da
   causa atribuível ao réu excluído. As custas da própria cliente não entram como perda, porque o
   processo continua e elas ainda podem ser recuperadas do réu que permanece.

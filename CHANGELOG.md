@@ -1,5 +1,21 @@
 # Changelog
 
+## [4.7.1] - 2026-12-04
+
+### Adicionado
+- **Modo 4: art. 523, §1º, CPC contra a cliente.** O campo "Pagou em 15 dias" deixou de ficar travado no modo 4. Se a parte adversa iniciar o cumprimento de sentença e a cliente não pagar em 15 dias:
+  - "Não": multa de 10% e honorários de 10% sobre o devido (honorários + custas `[ADVERSA]`);
+  - "Parcial": mesmo critério do modo 1 (v4.6.7). A dívida é apurada na data do pagamento, o valor pago é imputado primeiro nos juros e depois no capital (art. 354 CC), o saldo é atualizado até hoje e os 10% + 10% incidem sobre ele. O valor pago entra na perda como desembolso efetivo, corrigido;
+  - com justiça gratuita da cliente, os acréscimos também ficam com a exigibilidade suspensa;
+  - o laudo ganhou a seção "Cumprimento de sentença" com a imputação do pagamento.
+- O campo "Cobrar Juros sobre Custas" também foi liberado no modo 4. "Sim" aplica juros às custas `[ADVERSA]` pelo termo dos honorários; "Não" aplica só correção. As custas pagas pela própria cliente continuam sem juros.
+
+### Alterado
+- Os títulos dos cartões de modo ganharam uma segunda linha para o trecho entre parênteses, que antes ficava cortado.
+
+### Corrigido
+- Laudo do modo 4: sem art. 523, a numeração das seções pulava de 3 para 5. Agora é sequencial.
+
 ## [4.7.0] - 2026-12-04
 
 ### Adicionado

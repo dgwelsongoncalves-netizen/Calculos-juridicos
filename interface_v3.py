@@ -21,8 +21,9 @@ GITHUB_REPO = "dgwelsongoncalves-netizen/Calculos-juridicos"
 # Campos que só valem no modo 4 (sucumbência do cliente); ficam desabilitados nos demais modos.
 CAMPOS_SO_MODO_SUCUMBENCIA = (ops.CAMPO_DESFECHO, ops.CAMPO_REGRA, ops.CAMPO_JUROS_HONORARIOS,
                               ops.CAMPO_DATA_INTIMACAO, ops.CAMPO_MAJORACAO, ops.CAMPO_JG_CLIENTE)
-# Campos que não se aplicam ao modo 4 e ficam travados nele.
-CAMPOS_TRAVADOS_MODO_SUCUMBENCIA = ("Atuação", "Juros sobre Custas", "Base Honorários")
+# Campos que não se aplicam ao modo 4 e ficam travados nele. "Pagou em 15 dias" e "Juros sobre Custas"
+# continuam editáveis: o art. 523 também incide contra a cliente, e os juros valem para as custas [ADVERSA].
+CAMPOS_TRAVADOS_MODO_SUCUMBENCIA = ("Atuação", "Base Honorários")
 ARQUIVO_RASCUNHO = Path.home() / ".nash_rascunho_auto.xlsx"
 
 
@@ -269,8 +270,10 @@ class NashDataEntryGUI:
             f_card.grid(row=0, column=idx, sticky="nsew", padx=5)
             frame_modo.columnconfigure(idx, weight=1)
 
+            # Com quatro cartões, o título não cabe numa linha: o trecho entre parênteses vai para a linha de baixo.
+            titulo_quebrado = titulo.replace(" (", "\n(", 1)
             rb = ttk.Radiobutton(
-                f_card, text=titulo, variable=self.modo_calculo, value=val_modo,
+                f_card, text=titulo_quebrado, variable=self.modo_calculo, value=val_modo,
                 command=self.aplicar_modo_calculo
             )
             rb.pack(anchor="w")
@@ -415,17 +418,15 @@ class NashDataEntryGUI:
         self.atualizar_resumo_rapido()
 
     def _aplicar_campos_sucumbencia(self, ativo):
-        """Modo 4: liga os campos próprios e trava os que não se aplicam (art. 523, juros de custas, base, atuação)."""
+        """Modo 4: liga os campos próprios e trava os que não se aplicam (base dos honorários e atuação)."""
         for chave in CAMPOS_SO_MODO_SUCUMBENCIA:
             widget = self.widgets_param[chave]
             estado_ligado = "readonly" if isinstance(widget, ttk.Combobox) else "normal"
             widget.config(state=estado_ligado if ativo else "disabled")
         if ativo:
-            # Só polo ativo; sem multa do art. 523; honorários sobre o valor da causa (art. 85, §2º, CPC).
+            # Só polo ativo; honorários sobre o valor da causa (art. 85, §2º, CPC).
             self.vars_param["Atuação"].set("AUTOR")
-            self.vars_param["Pagamento Voluntário 15d"].set("Não se aplica")
             self.vars_param["Base Honorários"].set("VALOR DA CAUSA")
-            self.widgets_param["Pagamento Voluntário 15d"].config(state="disabled")
         for chave in CAMPOS_TRAVADOS_MODO_SUCUMBENCIA:
             self.widgets_param[chave].config(state="disabled" if ativo else "readonly")
 

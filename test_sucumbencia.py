@@ -247,3 +247,70 @@ def test_resumo_serializavel_em_json(rodar):
     import json
     res, _ = rodar(params(('Data do Trânsito', '10/03/2025')), custas=CUSTAS_MISTAS)
     assert json.loads(json.dumps(res)) == res
+
+
+# --- 8. Art. 523, §1º, CPC contra a cliente (v4.7.1) ---
+# Sem pagamento voluntário em 15 dias, multa de 10% e honorários de 10% sobre o devido.
+def test_art523_sem_pagamento_acrescenta_20_por_cento(rodar):
+    res, laudo = rodar(params(('Data do Trânsito', '10/03/2025'), ('Pagamento Voluntário 15d', 'Não')))
+    devido = hon_sem_juros() * (1 + TAXA_LEGAL * meses_ate_hoje(2025, 3))
+    assert res['acrescimos_art_523'] == pytest.approx(devido * 0.20, abs=0.02)
+    assert res['perda_sucumbencia'] == pytest.approx(devido * 1.20, abs=0.02)
+    assert any('art. 523, §1º' in linha for linha in laudo)
+
+
+def test_art523_nao_se_aplica_nao_acrescenta(rodar):
+    res, _ = rodar(params(('Data do Trânsito', '10/03/2025'), ('Pagamento Voluntário 15d', 'Não se aplica')))
+    assert res['acrescimos_art_523'] == 0.0
+
+
+def test_art523_parcial_abate_na_data_e_incide_sobre_o_saldo(rodar):
+    # R6, honorários de 10% sobre 10.000 (propositura 01/2020), juros desde o trânsito (03/2025).
+    # Pagamento de 500 em 10/06/2025:
+    #   capital na data = 1.000 x 1,004^66 (IPCA de 01/2020 a 06/2025); juros = capital x 0,6% x 4 meses (03 a 06/2025).
+    #   imputação (art. 354 CC): juros primeiro, o restante no capital.
+    #   de 07/2025 até hoje (k meses): capital x 1,004^k e juros simples de 0,6% a.m. sobre o capital corrigido.
+    #   multa e honorários de 10% sobre o saldo de hoje; o valor pago entra na perda corrigido pelo IPCA.
+    capital = 1000 * (1 + IPCA) ** 66
+    juros = capital * TAXA_LEGAL * 4
+    capital_restante = capital - (500 - juros)
+    k = meses_ate_hoje(2025, 6) - 1
+    capital_hoje = capital_restante * (1 + IPCA) ** k
+    saldo = capital_hoje * (1 + TAXA_LEGAL * k)
+    pago_corrigido = 500 * (1 + IPCA) ** k
+    res, laudo = rodar(params(('Data do Trânsito', '10/03/2025'), ('Pagamento Voluntário 15d', 'Parcial'),
+                              ('Valor Pagamento Parcial (R$)', '500'), (nash.CAMPO_DATA_PAGAMENTO_PARCIAL, '10/06/2025')))
+    assert res['acrescimos_art_523'] == pytest.approx(saldo * 0.20, abs=0.02)
+    assert res['pagamento_parcial_corrigido'] == pytest.approx(pago_corrigido, abs=0.01)
+    assert res['perda_sucumbencia'] == pytest.approx(saldo * 1.20 + pago_corrigido, abs=0.05)
+    assert any('imputado nos juros' in linha for linha in laudo)
+
+
+def test_art523_parcial_sem_data_gera_erro(rodar):
+    with pytest.raises(nash.EntradaInvalidaError, match='Parcial'):
+        rodar(params(('Data do Trânsito', '10/03/2025'), ('Pagamento Voluntário 15d', 'Parcial'), ('Valor Pagamento Parcial (R$)', '500')))
+
+
+def test_art523_com_termo_intimacao_exige_data_da_intimacao(rodar):
+    with pytest.raises(nash.EntradaInvalidaError, match='Intimação'):
+        rodar(params(('Data do Trânsito', '10/03/2025'), ('Pagamento Voluntário 15d', 'Não'),
+                     ('Juros Honorários a partir de', 'Intimação para pagamento')))
+
+
+def test_art523_com_jg_da_cliente_fica_suspenso(rodar):
+    res, _ = rodar(params(('Data do Trânsito', '10/03/2025'), ('Pagamento Voluntário 15d', 'Não'), ('JG do Cliente', 'Sim')))
+    assert res['perda_sucumbencia'] == 0.0
+    assert res['perda_suspensa'] == pytest.approx((res['honorarios_parte_adversa']) * 1.20, abs=0.02)
+
+
+def test_juros_sobre_custas_nao_deixa_custas_adversa_so_com_correcao(rodar):
+    res, _ = rodar(params(('Data do Trânsito', '10/03/2025'), ('Juros sobre Custas', 'Não (Sem Juros)')), custas=CUSTAS_MISTAS)
+    assert res['custas_parte_adversa'] == pytest.approx(1000 * (1 + IPCA) ** meses_ate_hoje(2025, 2), abs=0.01)
+
+
+def test_secoes_do_laudo_numeradas_sem_lacuna(rodar):
+    # Sem art. 523 não há a seção de cumprimento; a numeração não pode pular (antes ia de 3 para 5).
+    import re
+    _, laudo = rodar(params())
+    numeros = [int(m.group(1)) for linha in laudo if (m := re.match(r'^(\d)\. [A-ZÁÉÍÓÚÇÃÕ]', linha))]
+    assert numeros == list(range(1, len(numeros) + 1)) and len(numeros) == 5

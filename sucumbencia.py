@@ -52,6 +52,11 @@ TETO_HONORARIOS = 0.20
 TOLERANCIA_PERCENTUAL = 1e-9
 # Art. 98, §3º, CPC: condição suspensiva por 5 anos após o trânsito em julgado.
 ANOS_SUSPENSAO_JG = 5
+# Art. 523, §1º, CPC: sem pagamento voluntário em 15 dias, multa de 10% e honorários de 10%.
+PERCENTUAL_MULTA_523 = 0.10
+PERCENTUAL_HONORARIOS_523 = 0.10
+STATUS_523_NAO = "NAO"
+STATUS_523_PARCIAL = "PARCIAL"
 
 REGRAS_VALIDAS = ("R1", "R2", "R3", "R4", "R5", "R6", "R7")
 REGRA_PADRAO = "R6"  # Lei 14.905/24, usada só se nem o parâmetro nem a Aba 2 indicarem a regra
@@ -92,15 +97,23 @@ class ParametrosSucumbencia:
     termo_juros_pedidos: str
     datas_termo_pedidos: dict
     data_calculo: Any
+    juros_sobre_custas: bool = True
+    status_523: str = ""             # "", STATUS_523_NAO ou STATUS_523_PARCIAL
+    valor_pago_parcial: float = 0.0
+    data_pago_parcial: Any = None
 
     @property
     def data_juros_honorarios(self):
         return self.data_transito if self.termo_juros_honorarios == TERMO_TRANSITO else self.data_intimacao
 
+    def juros_ativos_em(self, data) -> bool:
+        """True se o termo dos juros (trânsito ou intimação) já ocorreu na data informada."""
+        d = self.data_juros_honorarios
+        return pd.notna(d) and d <= data
+
     @property
     def juros_iniciados(self) -> bool:
-        d = self.data_juros_honorarios
-        return pd.notna(d) and d <= self.data_calculo
+        return self.juros_ativos_em(self.data_calculo)
 
 
 @dataclass
@@ -185,12 +198,46 @@ class Honorarios:
 
 
 @dataclass
+class Cumprimento523:
+    """Acréscimos do art. 523, §1º, CPC quando a cliente não paga (ou paga em parte) em 15 dias.
+
+    No pagamento parcial, segue o critério do modo 1 (v4.6.7): a dívida é apurada na data do
+    pagamento, o valor pago é imputado primeiro nos juros e depois no capital (art. 354 CC), e o
+    saldo restante é atualizado até hoje. Multa e honorários de 10% incidem sobre esse saldo.
+    """
+    status: str
+    base: float                    # saldo sobre o qual incidem os 10% + 10% (hoje)
+    multa: float
+    honorarios: float
+    data_pagamento: Any = None
+    valor_pago: float = 0.0
+    valor_pago_corrigido: float = 0.0
+    devido_principal_na_data: float = 0.0
+    devido_juros_na_data: float = 0.0
+    juros_abatidos: float = 0.0
+    principal_abatido: float = 0.0
+    excesso: float = 0.0
+
+    @property
+    def acrescimos(self) -> float:
+        return self.multa + self.honorarios
+
+    @property
+    def valor_pago_efetivo_corrigido(self) -> float:
+        """Parte do pagamento que quitou dívida (o excesso deve ser restituído), corrigida até hoje."""
+        if self.valor_pago <= 0:
+            return 0.0
+        return self.valor_pago_corrigido * (self.valor_pago - self.excesso) / self.valor_pago
+
+
+@dataclass
 class ResultadoSucumbencia:
     params: ParametrosSucumbencia
     honorarios: Honorarios
     custas_cliente: list[ItemCusta] = field(default_factory=list)
     custas_adversa: list[ItemCusta] = field(default_factory=list)
     pedidos: list[ItemPedido] = field(default_factory=list)
+    cumprimento: Cumprimento523 | None = None
 
     @property
     def total_custas_cliente(self) -> float:
@@ -201,9 +248,23 @@ class ResultadoSucumbencia:
         return round(sum(c.valor_atualizado for c in self.custas_adversa), 2)
 
     @property
-    def devido_parte_adversa(self) -> float:
-        """Honorários + custas a reembolsar: o que a cliente deve à parte vencedora."""
+    def devido_sem_abatimento(self) -> float:
+        """Honorários + custas a reembolsar, atualizados até hoje, sem descontar pagamento parcial."""
         return round(round(self.honorarios.total, 2) + self.total_custas_adversa, 2)
+
+    @property
+    def devido_parte_adversa(self) -> float:
+        """O que a cliente ainda deve à parte vencedora hoje, já com os acréscimos do art. 523."""
+        c = self.cumprimento
+        if c is None:
+            return self.devido_sem_abatimento
+        principal = c.base if c.status == STATUS_523_PARCIAL else self.devido_sem_abatimento
+        return round(principal + c.acrescimos, 2)
+
+    @property
+    def pago_parcial_na_perda(self) -> float:
+        """Pagamento parcial já feito à parte adversa (desembolso efetivo), corrigido até hoje."""
+        return round(self.cumprimento.valor_pago_efetivo_corrigido, 2) if self.cumprimento else 0.0
 
     @property
     def custas_cliente_na_perda(self) -> float:
@@ -214,7 +275,7 @@ class ResultadoSucumbencia:
     @property
     def perda_exigivel(self) -> float:
         devido = 0.0 if self.params.jg_cliente else self.devido_parte_adversa
-        return round(self.custas_cliente_na_perda + devido, 2)
+        return round(self.custas_cliente_na_perda + self.pago_parcial_na_perda + devido, 2)
 
     @property
     def perda_suspensa(self) -> float:
@@ -355,10 +416,22 @@ def ler_parametros(get_param: Callable, motor, df_pedidos: pd.DataFrame, data_ca
             "TRANSITO": get_param("Data do Trânsito", pd.NaT, is_date=True),
         },
         data_calculo=data_calculo,
+        # Mesmo campo do modo 1. Aqui vale para as custas [ADVERSA], pelo termo dos honorários.
+        juros_sobre_custas="NAO" not in _normalizar(get_param("Juros sobre Custas", "Sim")),
+        status_523=_status_523(get_param("Pagamento Voluntário 15d", "")),
+        valor_pago_parcial=motor.limpar_moeda_estrito(get_param("Valor Pagamento Parcial (R$)", 0.0), "Parâmetro 'Valor Pagamento Parcial (R$)'"),
+        data_pago_parcial=get_param(motor.CAMPO_DATA_PAGAMENTO_PARCIAL, pd.NaT, is_date=True),
     )
     validar_parametros(params)
     log.info("modulo=sucumbencia evento=regra_aplicada regra=%s origem=%s", regra, origem_regra)
     return params
+
+
+def _status_523(texto: Any) -> str:
+    t = _normalizar(texto)
+    if t == "NAO":
+        return STATUS_523_NAO
+    return STATUS_523_PARCIAL if t == "PARCIAL" else ""
 
 
 def validar_parametros(p: ParametrosSucumbencia) -> None:
@@ -376,6 +449,15 @@ def validar_parametros(p: ParametrosSucumbencia) -> None:
             raise EntradaSucumbenciaError(
                 f"Honorários de {p.perc_honorarios * 100:g}% + majoração recursal de {p.majoracao_recursal * 100:g}% "
                 f"ultrapassam o teto de {TETO_HONORARIOS * 100:g}% (art. 85, §11, CPC).")
+    if p.status_523 == STATUS_523_PARCIAL:
+        if p.valor_pago_parcial <= 0 or pd.isna(p.data_pago_parcial):
+            raise EntradaSucumbenciaError("O pagamento voluntário foi marcado como 'Parcial', mas o 'Valor Pagamento Parcial (R$)' "
+                                          "ou a 'Data do Pagamento Parcial' não foi preenchido.")
+        if p.data_pago_parcial > p.data_calculo:
+            raise EntradaSucumbenciaError("A 'Data do Pagamento Parcial' é posterior à data do cálculo.")
+    if p.status_523 and p.termo_juros_honorarios == TERMO_INTIMACAO and pd.isna(p.data_intimacao):
+        raise EntradaSucumbenciaError("Com a multa do art. 523 ('Pagou em 15 dias' = Não ou Parcial) houve intimação para "
+                                      "pagamento: preencha a 'Data da Intimação p/ Pagamento'.")
     if not 0 < p.proporcao_honorarios <= 1 or not 0 <= p.proporcao_custas <= 1:
         raise EntradaSucumbenciaError("'Proporção Honorários (%)' deve estar entre 0% (exclusive) e 100%, e "
                                       "'Proporção Custas (%)' entre 0% e 100%.")
@@ -384,7 +466,7 @@ def validar_parametros(p: ParametrosSucumbencia) -> None:
 # ---------------------------------------------------------------------------
 # Cálculo (núcleo sem leitura de arquivos)
 # ---------------------------------------------------------------------------
-def calcular_honorarios(p: ParametrosSucumbencia, fatores: Fatores) -> Honorarios:
+def calcular_honorarios(p: ParametrosSucumbencia, fatores: Fatores, data_fim=None) -> Honorarios:
     """Honorários de sucumbência devidos à parte adversa.
 
     - Percentual: sobre o valor da causa corrigido desde o ajuizamento (art. 85, §2º, CPC;
@@ -392,38 +474,47 @@ def calcular_honorarios(p: ParametrosSucumbencia, fatores: Fatores) -> Honorario
     - Fixos (art. 85, §8º): corrigidos desde a sentença que os arbitrou.
     - Juros: a partir do trânsito ou da intimação para pagamento, conforme o parâmetro. Se a
       data ainda não ocorreu, só correção (fator_correcao_monetaria_pura).
+    `data_fim` (padrão: data do cálculo) permite apurar o valor na data de um pagamento parcial.
     """
+    data_fim = p.data_calculo if data_fim is None else data_fim
+    juros = p.juros_ativos_em(data_fim)
     fixos = p.honorarios_fixos > 0
     base = p.honorarios_fixos if fixos else p.valor_causa
     d_ini = p.data_sentenca if fixos else p.data_propositura
     perc_total = 1.0 if fixos else p.perc_honorarios + p.majoracao_recursal
-    if p.juros_iniciados:
-        f_cm, f_jur = fatores.atualizar(p.regra, d_ini, p.data_juros_honorarios, p.data_calculo)
+    if juros:
+        f_cm, f_jur = fatores.atualizar(p.regra, d_ini, p.data_juros_honorarios, data_fim)
     else:
-        f_cm, f_jur = fatores.correcao_pura(p.regra, d_ini, p.data_calculo), 0.0
+        f_cm, f_jur = fatores.correcao_pura(p.regra, d_ini, data_fim), 0.0
     principal = base * f_cm * perc_total * p.proporcao_honorarios
-    log.info("modulo=sucumbencia evento=honorarios base=%s fator_cm=%.7f fator_juros=%.6f perc_total=%.4f proporcao=%.4f juros_iniciados=%s",
-             "FIXOS" if fixos else "VALOR_DA_CAUSA", f_cm, f_jur, perc_total, p.proporcao_honorarios, p.juros_iniciados)
+    log.info("modulo=sucumbencia evento=honorarios data_fim=%s base=%s fator_cm=%.7f fator_juros=%.6f perc_total=%.4f proporcao=%.4f juros=%s",
+             data_fim.date(), "FIXOS" if fixos else "VALOR_DA_CAUSA", f_cm, f_jur, perc_total, p.proporcao_honorarios, juros)
     return Honorarios(fixos=fixos, base=base, data_inicio_correcao=d_ini, perc_fixado=p.perc_honorarios,
                       majoracao=p.majoracao_recursal, perc_total=perc_total, proporcao=p.proporcao_honorarios,
                       fator_cm=f_cm, fator_juros=f_jur, principal=principal, juros=principal * f_jur)
 
 
-def calcular_custas(p: ParametrosSucumbencia, df_custas: pd.DataFrame, fatores: Fatores) -> tuple[list[ItemCusta], list[ItemCusta]]:
+def calcular_custas(p: ParametrosSucumbencia, df_custas: pd.DataFrame, fatores: Fatores,
+                    data_fim=None) -> tuple[list[ItemCusta], list[ItemCusta]]:
     """Separa e atualiza as custas da cliente e as custas da parte adversa a reembolsar.
 
     - Custas da cliente: só correção (ninguém deve juros a ela sobre esse valor).
     - Custas da parte adversa (art. 82, §2º, CPC): correção desde o desembolso e juros pelo
-      mesmo termo dos honorários, aplicada a 'Proporção Custas (%)'.
+      mesmo termo dos honorários (se 'Juros sobre Custas' = Sim), aplicada a 'Proporção Custas (%)'.
+    Com `data_fim`, só entram as custas desembolsadas até essa data.
     """
+    data_fim = p.data_calculo if data_fim is None else data_fim
+    juros = p.juros_sobre_custas and p.juros_ativos_em(data_fim)
     cliente, adversa = [], []
     for _, r in df_custas.iterrows():
         desc = str(r.get("Descrição", ""))
         d = r["Data Desembolso"]
+        if d > data_fim:
+            continue
         v = float(r["Valor Histórico"])
         e_adversa = MARCADOR_CUSTA_ADVERSA in desc.upper()
-        d_jur = max(p.data_juros_honorarios, d) if (e_adversa and p.juros_iniciados) else pd.NaT
-        f_cm, f_jur = fatores.custas(d, d_jur, p.data_calculo)
+        d_jur = max(p.data_juros_honorarios, d) if (e_adversa and juros) else pd.NaT
+        f_cm, f_jur = fatores.custas(d, d_jur, data_fim)
         if pd.isna(d_jur):
             f_jur = 0.0
         prop = p.proporcao_custas if e_adversa else 1.0
@@ -455,11 +546,87 @@ def calcular_pedidos(p: ParametrosSucumbencia, df_pedidos: pd.DataFrame, fatores
     return itens
 
 
+def _deltas(fator_t1: tuple[float, float], fator_t2: tuple[float, float], selic_unica: bool) -> tuple[float, float]:
+    """Variação de correção e de juros entre duas datas, a partir de fatores com a mesma base.
+
+    Mesmo critério da conta gráfica do modo 1 (avancar_tempo_cg): o mês da data-base não é contado
+    duas vezes, e os juros são simples sobre o capital corrigido. Na Selic pura (R2), a Selic é
+    índice único de correção e juros e entra toda no fator de correção.
+    """
+    (cm1, j1), (cm2, j2) = fator_t1, fator_t2
+    if selic_unica:
+        return ((1 + j2) / (1 + j1) if (1 + j1) > 0 else 1.0), 0.0
+    return (cm2 / cm1 if cm1 > 0 else 1.0), j2 - j1
+
+
+def _saldo_apos_pagamento(p: ParametrosSucumbencia, df_custas: pd.DataFrame, fatores: Fatores,
+                          custas_adversa_hoje: list[ItemCusta]) -> Cumprimento523:
+    """Pagamento parcial: apura a dívida na data, imputa (art. 354 CC) e atualiza o saldo até hoje."""
+    d, hoje, pago = p.data_pago_parcial, p.data_calculo, p.valor_pago_parcial
+    hon_d = calcular_honorarios(p, fatores, d)
+    _, adv_d = calcular_custas(p, df_custas, fatores, d)
+    # Dois grupos, cada um com o seu índice: honorários (regra escolhida) e custas [ADVERSA] (critério das custas).
+    principal_custas = sum(c.valor_historico * c.fator_cm * c.proporcao for c in adv_d)
+    grupos = {"HON": [hon_d.principal, hon_d.juros],
+              "CUSTAS": [principal_custas, sum(c.valor_atualizado for c in adv_d) - principal_custas]}
+    princ_d, juros_d = sum(g[0] for g in grupos.values()), sum(g[1] for g in grupos.values())
+
+    juros_abatidos = min(pago, juros_d)
+    principal_abatido = min(pago - juros_abatidos, princ_d)
+    excesso = pago - juros_abatidos - principal_abatido
+    for g in grupos.values():
+        g[1] *= (1 - juros_abatidos / juros_d) if juros_d > 0 else 0.0
+        g[0] *= (1 - principal_abatido / princ_d) if princ_d > 0 else 0.0
+
+    # Atualização do saldo da data do pagamento até hoje. Os juros só correm se o termo já ocorreu.
+    # Os fatores da data-base (d) e de hoje usam o mesmo termo de juros, para o delta ficar correto.
+    d_jur = max(d, p.data_juros_honorarios) if p.juros_iniciados else pd.NaT
+    if pd.notna(d_jur):
+        selic_unica = p.regra == "R2" and not p.is_fazenda
+        hon_delta = _deltas(fatores.atualizar(p.regra, d, d_jur, d), fatores.atualizar(p.regra, d, d_jur, hoje), selic_unica)
+    else:
+        hon_delta = (fatores.correcao_pura(p.regra, d, hoje) / fatores.correcao_pura(p.regra, d, d), 0.0)
+    if pd.notna(d_jur) and p.juros_sobre_custas:
+        custas_delta = _deltas(fatores.custas(d, d_jur, d), fatores.custas(d, d_jur, hoje), False)
+    else:
+        custas_delta = (fatores.custas(d, pd.NaT, hoje)[0] / fatores.custas(d, pd.NaT, d)[0], 0.0)
+    for nome, (f_cm, f_jur) in (("HON", hon_delta), ("CUSTAS", custas_delta)):
+        g = grupos[nome]
+        g[0] *= f_cm
+        g[1] = g[1] * f_cm + g[0] * f_jur
+    custas_posteriores = sum(c.valor_atualizado for c in custas_adversa_hoje if c.data > d)
+    base = sum(g[0] + g[1] for g in grupos.values()) + custas_posteriores
+
+    # O valor pago é desembolso efetivo da cliente: entra na perda, corrigido (como as custas dela).
+    pago_corrigido = pago * fatores.custas(d, pd.NaT, hoje)[0] / fatores.custas(d, pd.NaT, d)[0]
+    log.info("modulo=sucumbencia evento=pagamento_parcial_523 data=%s devido_principal=%.2f devido_juros=%.2f pago=%.2f "
+             "juros_abatidos=%.2f principal_abatido=%.2f excesso=%.2f saldo_hoje=%.2f",
+             d.date(), princ_d, juros_d, pago, juros_abatidos, principal_abatido, excesso, base)
+    return Cumprimento523(STATUS_523_PARCIAL, base, base * PERCENTUAL_MULTA_523, base * PERCENTUAL_HONORARIOS_523,
+                          data_pagamento=d, valor_pago=pago, valor_pago_corrigido=pago_corrigido,
+                          devido_principal_na_data=princ_d, devido_juros_na_data=juros_d,
+                          juros_abatidos=juros_abatidos, principal_abatido=principal_abatido, excesso=excesso)
+
+
+def calcular_cumprimento(p: ParametrosSucumbencia, df_custas: pd.DataFrame, fatores: Fatores,
+                         honorarios: Honorarios, custas_adversa: list[ItemCusta]) -> Cumprimento523 | None:
+    """Art. 523, §1º, CPC contra a cliente: multa e honorários de 10% se não pagou em 15 dias."""
+    if p.status_523 == STATUS_523_NAO:
+        base = round(honorarios.total, 2) + sum(c.valor_atualizado for c in custas_adversa)
+        log.info("modulo=sucumbencia evento=art523 status=NAO base=%.2f", base)
+        return Cumprimento523(STATUS_523_NAO, base, base * PERCENTUAL_MULTA_523, base * PERCENTUAL_HONORARIOS_523)
+    if p.status_523 == STATUS_523_PARCIAL:
+        return _saldo_apos_pagamento(p, df_custas, fatores, custas_adversa)
+    return None
+
+
 def calcular(p: ParametrosSucumbencia, df_pedidos: pd.DataFrame, df_custas: pd.DataFrame, fatores: Fatores) -> ResultadoSucumbencia:
-    """Calcula os três blocos (desembolso, devido à parte adversa e pretensão não acolhida)."""
+    """Calcula os blocos do laudo: desembolso, devido à parte adversa (com art. 523) e pretensão."""
     custas_cliente, custas_adversa = calcular_custas(p, df_custas, fatores)
-    return ResultadoSucumbencia(params=p, honorarios=calcular_honorarios(p, fatores), custas_cliente=custas_cliente,
-                                custas_adversa=custas_adversa, pedidos=calcular_pedidos(p, df_pedidos, fatores))
+    honorarios = calcular_honorarios(p, fatores)
+    return ResultadoSucumbencia(params=p, honorarios=honorarios, custas_cliente=custas_cliente,
+                                custas_adversa=custas_adversa, pedidos=calcular_pedidos(p, df_pedidos, fatores),
+                                cumprimento=calcular_cumprimento(p, df_custas, fatores, honorarios, custas_adversa))
 
 
 # ---------------------------------------------------------------------------
@@ -494,7 +661,7 @@ class _Planilha:
     COLUNAS = 8
 
     def __init__(self, ws):
-        self.ws, self.linha = ws, 1
+        self.ws, self.linha, self.n_secao = ws, 1, 0
         self.f_titulo = Font(name="Arial", size=14, bold=True, color="FFFFFF")
         self.f_negrito = Font(name="Arial", size=11, bold=True)
         self.fundo_titulo = PatternFill(start_color="7F1D1D", end_color="7F1D1D", fill_type="solid")
@@ -514,6 +681,11 @@ class _Planilha:
         if altura:
             ws.row_dimensions[n].height = altura
         self.linha += 1
+
+    def secao(self, titulo, fundo):
+        """Título de seção numerado em sequência (seções opcionais, como a do art. 523, não deixam lacuna)."""
+        self.n_secao += 1
+        self.faixa(f"{self.n_secao}. {titulo}", fundo)
 
     def par(self, rotulo, valor):
         self.ws.cell(row=self.linha, column=1, value=rotulo).font = self.f_negrito
@@ -555,7 +727,7 @@ class _Planilha:
 
 def _secao_honorarios(pl: _Planilha, res: ResultadoSucumbencia):
     h = res.honorarios
-    pl.faixa("1. HONORÁRIOS DE SUCUMBÊNCIA DEVIDOS À PARTE ADVERSA (art. 85, CPC)", pl.fundo_cinza)
+    pl.secao("HONORÁRIOS DE SUCUMBÊNCIA DEVIDOS À PARTE ADVERSA (art. 85, CPC)", pl.fundo_cinza)
     pl.cabecalho(["Base", "Início da correção", "Valor base", "Fator de atualização", "Percentual",
                   "Proporção", "Juros de mora (%)", "Total"])
     if h.fixos:
@@ -574,7 +746,7 @@ def _secao_honorarios(pl: _Planilha, res: ResultadoSucumbencia):
 
 
 def _secao_custas(pl: _Planilha, titulo, itens: list[ItemCusta], rotulo_total, com_juros):
-    pl.faixa(titulo, pl.fundo_cinza)
+    pl.secao(titulo, pl.fundo_cinza)
     pl.cabecalho(["ID / Folha", "Descrição", "Data", "Valor histórico", "Fator de correção",
                   "Juros de mora (%)" if com_juros else "Juros", "Proporção", "Atualizado"])
     for c in itens:
@@ -588,13 +760,40 @@ def _secao_custas(pl: _Planilha, titulo, itens: list[ItemCusta], rotulo_total, c
     pl.pular()
 
 
+def _secao_cumprimento(pl: _Planilha, res: ResultadoSucumbencia):
+    c = res.cumprimento
+    if c is None:
+        return
+    pl.secao("CUMPRIMENTO DE SENTENÇA: ART. 523, §1º, CPC (sem pagamento voluntário em 15 dias)", pl.fundo_cinza)
+    if c.status == STATUS_523_PARCIAL:
+        pl.par("Critério:", "Dívida apurada na data do pagamento; valor pago imputado primeiro nos juros e depois no capital "
+                            "(art. 354 CC); saldo restante atualizado até hoje. Multa e honorários de 10% sobre esse saldo.")
+        pl.total(f"Devido em {_fmt_data(c.data_pagamento)}: capital", c.devido_principal_na_data)
+        pl.total(f"Devido em {_fmt_data(c.data_pagamento)}: juros", c.devido_juros_na_data)
+        pl.total(f"(-) Pagamento parcial em {_fmt_data(c.data_pagamento)}", c.valor_pago)
+        pl.total("    imputado nos juros", c.juros_abatidos)
+        pl.total("    imputado no capital", c.principal_abatido)
+        if c.excesso > 0:
+            pl.total("    excesso pago (a restituir à cliente)", c.excesso)
+        pl.total("Saldo restante atualizado até hoje (base do art. 523)", c.base)
+    else:
+        pl.total("Base: honorários + custas a reembolsar, atualizados até hoje", c.base)
+    pl.total(f"(+) Multa de {PERCENTUAL_MULTA_523 * 100:g}% (art. 523, §1º, CPC)", c.multa)
+    pl.total(f"(+) Honorários de {PERCENTUAL_HONORARIOS_523 * 100:g}% (art. 523, §1º, CPC)", c.honorarios)
+    pl.pular()
+
+
 def _secao_resumo(pl: _Planilha, res: ResultadoSucumbencia):
-    pl.faixa("4. RESUMO DO PREJUÍZO", pl.fundo_cinza)
+    pl.secao("RESUMO DO PREJUÍZO", pl.fundo_cinza)
     parcial = res.params.desfecho == DESFECHO_EXTINCAO_PARCIAL
     rot_custas = ("(a) Custas pagas pela cliente: não contadas (o processo prossegue e elas podem ser recuperadas ao final)"
                   if parcial else "(a) Desembolso efetivo: custas pagas pela cliente, atualizadas")
     pl.total(rot_custas, res.custas_cliente_na_perda)
-    pl.total("(b) Devido à parte adversa: honorários + custas a reembolsar", res.devido_parte_adversa)
+    if res.pago_parcial_na_perda > 0:
+        pl.total("(a) Desembolso efetivo: pagamento parcial à parte adversa, corrigido", res.pago_parcial_na_perda)
+    rot_devido = "(b) Devido à parte adversa: " + ("saldo restante + art. 523" if res.cumprimento and res.cumprimento.status == STATUS_523_PARCIAL
+                                                  else "honorários + custas a reembolsar" + (" + art. 523" if res.cumprimento else ""))
+    pl.total(rot_devido, res.devido_parte_adversa)
     pl.par("Exigibilidade de (b):", _texto_exigibilidade(res))
     pl.total("PREJUÍZO EXIGÍVEL HOJE: (a) + (b) exigível", res.perda_exigivel, destaque=True)
     if res.params.jg_cliente:
@@ -603,7 +802,7 @@ def _secao_resumo(pl: _Planilha, res: ResultadoSucumbencia):
 
 
 def _secao_pretensao(pl: _Planilha, res: ResultadoSucumbencia):
-    pl.faixa("5. INFORMATIVO: PRETENSÃO NÃO ACOLHIDA (fora do total, por não ser desembolso)", pl.fundo_info)
+    pl.secao("INFORMATIVO: PRETENSÃO NÃO ACOLHIDA (fora do total, por não ser desembolso)", pl.fundo_info)
     pl.cabecalho(["ID / Folha", "Descrição", "Data", "Valor pedido", "Regra", "Fator de atualização",
                   "Juros (%)", "Atualizado"])
     for i in res.pedidos:
@@ -637,10 +836,12 @@ def gerar_laudo(res: ResultadoSucumbencia, arquivo_saida: Path, versao: str, run
     pl.pular()
 
     _secao_honorarios(pl, res)
-    _secao_custas(pl, "2. CUSTAS DA PARTE ADVERSA A REEMBOLSAR (art. 82, §2º, CPC) - linhas [ADVERSA] da Aba 3",
-                  res.custas_adversa, "Total de custas a reembolsar:", com_juros=True)
-    _secao_custas(pl, "3. CUSTAS PAGAS PELA CLIENTE (só correção monetária)", res.custas_cliente,
+    titulo_adversa = ("CUSTAS DA PARTE ADVERSA A REEMBOLSAR (art. 82, §2º, CPC) - linhas [ADVERSA] da Aba 3"
+                      + ("" if p.juros_sobre_custas else " - sem juros (opção 'Juros sobre Custas' = Não)"))
+    _secao_custas(pl, titulo_adversa, res.custas_adversa, "Total de custas a reembolsar:", com_juros=True)
+    _secao_custas(pl, "CUSTAS PAGAS PELA CLIENTE (só correção monetária)", res.custas_cliente,
                   "Total de custas pagas pela cliente, atualizadas:", com_juros=False)
+    _secao_cumprimento(pl, res)
     _secao_resumo(pl, res)
     _secao_pretensao(pl, res)
 
@@ -694,6 +895,8 @@ def resumo_para_analytics(res: ResultadoSucumbencia) -> dict:
         "honorarios_parte_adversa": float(round(res.honorarios.total, 2)),
         "custas_parte_adversa": float(res.total_custas_adversa),
         "custas_cliente": float(res.total_custas_cliente),
+        "acrescimos_art_523": float(round(res.cumprimento.acrescimos, 2)) if res.cumprimento else 0.0,
+        "pagamento_parcial_corrigido": float(res.pago_parcial_na_perda),
     }
 
 
