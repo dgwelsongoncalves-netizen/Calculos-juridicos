@@ -1,5 +1,26 @@
 # Changelog
 
+## [4.7.0] - 2026-12-04
+
+### Adicionado
+- **Modo 4 — Sucumbência do Cliente (polo ativo):** calcula o custo de uma derrota da cliente autora na improcedência (art. 487, I, CPC) e na extinção sem resolução de mérito (art. 485, CPC), total ou só em relação a um dos réus. O laudo "Demonstrativo de Sucumbência do Cliente" separa três blocos:
+  - (a) custas pagas pela cliente, só com correção monetária;
+  - (b) devido à parte adversa: honorários sobre o valor da causa corrigido desde o ajuizamento (art. 85, §2º, CPC; Súm. 14 STJ) ou fixos corrigidos desde a sentença (§8º), com majoração recursal somada ao percentual e teto de 20% (§11), e custas da parte adversa a reembolsar, marcadas com `[ADVERSA]` na Aba 3 (art. 82, §2º);
+  - (c) pretensão não acolhida, atualizada, só como informação e fora do total.
+- Juros sobre honorários e custas a reembolsar a partir do **trânsito em julgado** ou da **intimação para pagamento**, escolhido caso a caso. Se a data ainda não ocorreu, o cálculo sai só com correção e o laudo diz isso, o que permite avaliar se vale recorrer.
+- **Justiça gratuita da cliente:** o devido à parte adversa aparece com exigibilidade suspensa por 5 anos após o trânsito (art. 98, §3º, CPC), separado da perda exigível.
+- **Extinção parcial:** a "Proporção Honorários (%)" é a parcela do valor da causa atribuível ao réu excluído. As custas da cliente não entram como perda, porque o processo continua.
+- **Painel gerencial:** cartão e coluna "Perda (Sucumbência)", com os valores suspensos entre parênteses. Neste modo, créditos, custas a recuperar e honorários a receber são gravados como zero, para não inflar os recebíveis. Registros antigos continuam funcionando (campos ausentes valem zero).
+- O laudo do modo 4 traz versão, data, identificador da execução e o SHA-256 da planilha de entrada. O hash do laudo gerado vai para o log.
+- Registros de decisão em `docs/decisoes/`: módulo separado para a sucumbência (0001), `Decimal` e divisão do `nash.py` (0002, a implementar) e análise de migração do motor para C ou Rust (0003, adiada).
+
+### Alterado
+- A tela grava o modo escolhido ("Modo de Cálculo") na aba Parametros do template, e ele é restaurado ao importar. Os modos 1 a 3 ignoram o campo: os resultados não mudam (suíte de testes anterior inalterada e passando).
+- Novos arquivos: `sucumbencia.py` (cálculo e laudo do modo 4) e `opcoes_sucumbencia.py` (nomes de campos compartilhados com a tela, sem pandas, para não atrasar a abertura do programa). O `nash.py` só ganhou o desvio para o modo 4.
+
+### Corrigido
+- Títulos das versões 4.6.6 e 4.6.5 neste CHANGELOG, que estavam sem o número.
+
 ## [4.6.7] - 2026-12-03
 
 ### Corrigido
@@ -11,14 +32,14 @@
 - Novo campo **"Data do Pagamento Parcial (523)"**, obrigatório quando o pagamento foi "Parcial". O valor e a data só ficam editáveis com "Parcial" selecionado.
 - Sem pagamento parcial, o total dos laudos é idêntico ao da v4.6.6 (168 cenários comparados).
 
- - 2026-12-03
+## [4.6.6] - 2026-12-03
 
 ### Corrigido
 - **Quebra de acordo com bloqueios/depósitos:** os valores lançados na Aba 4 eram ignorados nas modalidades 1 e 2 e não apareciam no laudo (defeito antigo, anterior à v4.6.4). Agora a dívida (saldo + multa e honorários contratuais + custas + art. 523) é consolidada na data do 1º bloqueio. Cada bloqueio é imputado primeiro nos juros e depois no capital (art. 354 do CC), e o saldo restante é atualizado pela regra do acordo até hoje. Custas e parcelas posteriores ao 1º bloqueio entram na data em que ocorreram. Bloqueio maior que a dívida aparece como excesso a restituir. Bloqueio anterior à data do inadimplemento gera erro: deve ser lançado como parcela paga.
 - Sem bloqueios, o resultado é idêntico ao da v4.6.5 (84 cenários comparados).
 - O resumo rápido da tela, no modo quebra de acordo, passou a descontar os bloqueios.
 
- - 2026-12-03
+## [4.6.5] - 2026-12-03
 
 ### Corrigido
 - **Pasta de rede:** o endereço `smb://...` copiado do gerenciador de arquivos era salvo como caminho e a pasta ficava inacessível, mas a tela dizia "configurada". Agora o endereço é convertido (`\\servidor\pasta` no Windows; montagem GVFS no Linux), e a gravação é testada antes de salvar. Configurações antigas com `smb:` são corrigidas ao abrir o programa.

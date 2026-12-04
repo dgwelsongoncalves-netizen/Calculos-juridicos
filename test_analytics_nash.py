@@ -114,3 +114,17 @@ def test_config_antiga_com_endereco_smb_e_corrigida_na_leitura(ambiente, monkeyp
     monkeypatch.setattr(analytics_nash, "PASTA_GVFS_LINUX", tmp_path / "gvfs")
     analytics_nash.salvar_pasta_rede("smb:/servidor.local/arquivos/NASH%20ANALYTICS")
     assert analytics_nash.obter_pasta_rede() == tmp_path / "gvfs" / "smb-share:server=servidor.local,share=arquivos" / "NASH ANALYTICS"
+
+
+def test_perda_sucumbencia_de_registro_antigo_vale_zero():
+    # Registros anteriores à v4.7.0 não têm os campos do modo sucumbência.
+    assert analytics_nash.perda_sucumbencia(REGISTRO) == (0.0, 0.0)
+    assert analytics_nash.valor_monetario({"perda_sucumbencia": "x"}, "perda_sucumbencia") == 0.0
+
+
+def test_registro_de_sucumbencia_preserva_campos(ambiente):
+    dados = dict(REGISTRO, resultado="IMPROCEDENCIA", perda_sucumbencia=548.08, perda_suspensa=3615.35, pretensao_nao_acolhida=105159.79)
+    caminho = analytics_nash.gravar_registro(dados, "usuario1")
+    lido = analytics_nash.ler_registro(caminho)
+    assert lido["resultado"] == "IMPROCEDENCIA"
+    assert analytics_nash.perda_sucumbencia(lido) == (548.08, 3615.35)

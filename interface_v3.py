@@ -14,9 +14,15 @@ from pathlib import Path
 import threading
 import nash
 import analytics_nash
+import opcoes_sucumbencia as ops
 import getpass
 
 GITHUB_REPO = "dgwelsongoncalves-netizen/Calculos-juridicos"
+# Campos que só valem no modo 4 (sucumbência do cliente); ficam desabilitados nos demais modos.
+CAMPOS_SO_MODO_SUCUMBENCIA = (ops.CAMPO_DESFECHO, ops.CAMPO_REGRA, ops.CAMPO_JUROS_HONORARIOS,
+                              ops.CAMPO_DATA_INTIMACAO, ops.CAMPO_MAJORACAO, ops.CAMPO_JG_CLIENTE)
+# Campos que não se aplicam ao modo 4 e ficam travados nele.
+CAMPOS_TRAVADOS_MODO_SUCUMBENCIA = ("Atuação", "Juros sobre Custas", "Base Honorários")
 ARQUIVO_RASCUNHO = Path.home() / ".nash_rascunho_auto.xlsx"
 
 
@@ -254,7 +260,8 @@ class NashDataEntryGUI:
         modos = [
             ("SENTENCA", "1. Cumprimento de Sentença (Condenação Judicial)", "Calcula Danos, Custas, Honorários Sucumbenciais e Multa Art. 523."),
             ("EXECUCAO_EXTRA", "2. Execução de Título Extrajudicial (Acordo / Contrato)", "Juros desde o vencimento + Hon. Art. 827 (Bloqueia Sentença/Trânsito/523)."),
-            ("QUEBRA_ACORDO", "3. Quebra de Acordo Homologado (Cláusula Penal)", "Com ou sem vencimento antecipado, abate parcelas na Aba 5, inclui custas da Aba 3 e aplica multa.")
+            ("QUEBRA_ACORDO", "3. Quebra de Acordo Homologado (Cláusula Penal)", "Com ou sem vencimento antecipado, abate parcelas na Aba 5, inclui custas da Aba 3 e aplica multa."),
+            (ops.MODO_SUCUMBENCIA, "4. Sucumbência do Cliente (Improcedência / Extinção)", "Polo ativo: honorários e custas devidos à parte adversa, custas perdidas e pedido não acolhido (informativo). Custas da adversa: [ADVERSA] na Aba 3.")
         ]
 
         for idx, (val_modo, titulo, subtitulo) in enumerate(modos):
@@ -267,7 +274,7 @@ class NashDataEntryGUI:
                 command=self.aplicar_modo_calculo
             )
             rb.pack(anchor="w")
-            tk.Label(f_card, text=subtitulo, fg="#475569", font=("Arial", 8), justify="left", wraplength=280).pack(anchor="w", pady=(2, 0))
+            tk.Label(f_card, text=subtitulo, fg="#475569", font=("Arial", 8), justify="left", wraplength=220).pack(anchor="w", pady=(2, 0))
 
         frame_cols = ttk.Frame(container)
         frame_cols.pack(fill="both", expand=True)
@@ -313,7 +320,15 @@ class NashDataEntryGUI:
             # A data é necessária para abater o pagamento na data certa (art. 523, §2º, CPC).
             (nash.CAMPO_DATA_PAGAMENTO_PARCIAL, "Entry", "", "↳ Data do Pagamento Parcial (523):"),
             ("Proporção Honorários (%)", "Entry", "100%", "Proporção de Rateio Honorários (%):"),
-            ("Proporção Custas (%)", "Entry", "100%", "Proporção de Rateio Custas (%):")
+            ("Proporção Custas (%)", "Entry", "100%", "Proporção de Rateio Custas (%):"),
+            # Modo 4 (sucumbência do cliente). Na extinção parcial, a "Proporção Honorários" é a parcela
+            # do valor da causa atribuível ao réu excluído.
+            (ops.CAMPO_DESFECHO, "Combo", list(ops.OPCOES_DESFECHO), "Modo 4 — Desfecho:"),
+            (ops.CAMPO_REGRA, "Combo", self.opcoes_regras, "↳ Regra de Atualização (Modo 4):"),
+            (ops.CAMPO_JUROS_HONORARIOS, "Combo", list(ops.OPCOES_JUROS_HONORARIOS), "↳ Juros dos Honorários desde:"),
+            (ops.CAMPO_DATA_INTIMACAO, "Entry", "", "↳ Data da Intimação p/ Pagamento:"),
+            (ops.CAMPO_MAJORACAO, "Entry", "", "↳ Majoração Recursal (%) (art. 85, §11):"),
+            (ops.CAMPO_JG_CLIENTE, "Combo", list(ops.OPCOES_JG_CLIENTE), "↳ Nosso Cliente tem Justiça Gratuita?")
         ]
 
         self._criar_campos_grade(frame_esq, campos_esquerda)
@@ -395,8 +410,24 @@ class NashDataEntryGUI:
             if modo == "QUEBRA_ACORDO":
                 self.notebook.select(self.tab_acordos)
 
+        self._aplicar_campos_sucumbencia(modo == ops.MODO_SUCUMBENCIA)
         self._toggle_pagamento_parcial()
         self.atualizar_resumo_rapido()
+
+    def _aplicar_campos_sucumbencia(self, ativo):
+        """Modo 4: liga os campos próprios e trava os que não se aplicam (art. 523, juros de custas, base, atuação)."""
+        for chave in CAMPOS_SO_MODO_SUCUMBENCIA:
+            widget = self.widgets_param[chave]
+            estado_ligado = "readonly" if isinstance(widget, ttk.Combobox) else "normal"
+            widget.config(state=estado_ligado if ativo else "disabled")
+        if ativo:
+            # Só polo ativo; sem multa do art. 523; honorários sobre o valor da causa (art. 85, §2º, CPC).
+            self.vars_param["Atuação"].set("AUTOR")
+            self.vars_param["Pagamento Voluntário 15d"].set("Não se aplica")
+            self.vars_param["Base Honorários"].set("VALOR DA CAUSA")
+            self.widgets_param["Pagamento Voluntário 15d"].config(state="disabled")
+        for chave in CAMPOS_TRAVADOS_MODO_SUCUMBENCIA:
+            self.widgets_param[chave].config(state="disabled" if ativo else "readonly")
 
     def montar_aba_danos(self):
         f_inline = tk.LabelFrame(
@@ -867,6 +898,21 @@ class NashDataEntryGUI:
             credito_principal = max(0.0, round(base_liquida + valor_multa - soma_ded, 2))
             perc_hon_str = f"{hon_pct:g}%"
             base_hon_str = "QUEBRA DE ACORDO"
+        elif modo == ops.MODO_SUCUMBENCIA:
+            # Estimativa simples (sem atualização) do que a cliente deve à parte adversa. O cálculo
+            # atualizado é feito pelo motor (sucumbencia.py).
+            credito_principal = 0.0
+            hon_fixo = self._parse_moeda_ui(self.vars_param.get("Honorários Fixos (R$)", tk.StringVar()).get())
+            hon_pct = (self._parse_moeda_ui(self.vars_param.get("Honorários Sucumbência (%)", tk.StringVar()).get())
+                       + self._parse_moeda_ui(self.vars_param.get(ops.CAMPO_MAJORACAO, tk.StringVar()).get()))
+            val_causa = self._parse_moeda_ui(self.vars_param.get("Valor Causa Original", tk.StringVar()).get())
+            prop_hon = self._parse_moeda_ui(self.vars_param.get("Proporção Honorários (%)", tk.StringVar()).get().replace("%", "")) or 100.0
+            if hon_fixo > 0:
+                honorarios_estimados, perc_hon_str = hon_fixo, "Fixos"
+            else:
+                honorarios_estimados = round(val_causa * (hon_pct / 100.0) * (prop_hon / 100.0), 2)
+                perc_hon_str = f"{hon_pct:g}%"
+            base_hon_str = "SUCUMBÊNCIA DO CLIENTE"
         else:
             credito_principal = max(0.0, soma_danos - soma_ded)
             hon_fixo = self._parse_moeda_ui(self.vars_param.get("Honorários Fixos (R$)", tk.StringVar()).get())
@@ -882,8 +928,16 @@ class NashDataEntryGUI:
                 honorarios_estimados = round(base_calc_hon * (hon_pct / 100.0), 2)
                 perc_hon_str = f"{hon_pct:g}%"
 
+        soma_custas_adversa = sum(
+            self._parse_moeda_ui(self.tree_custas.item(i, 'values')[3])
+            for i in self.tree_custas.get_children()
+            if len(self.tree_custas.item(i, 'values')) > 3
+            and ops.MARCADOR_CUSTA_ADVERSA in str(self.tree_custas.item(i, 'values')[1]).upper()
+        ) if hasattr(self, 'tree_custas') else 0.0
+
         return {
             "modo": modo,
+            "soma_custas_adversa": soma_custas_adversa,
             "soma_danos": soma_danos,
             "soma_custas": soma_custas_recuperaveis,
             "soma_sunk": soma_sunk_cost,
@@ -923,7 +977,15 @@ class NashDataEntryGUI:
             except Exception:
                 pass
 
-        if m["modo"] == "QUEBRA_ACORDO":
+        if m["modo"] == ops.MODO_SUCUMBENCIA:
+            custas_cliente = m['soma_custas'] + m['soma_sunk'] - m['soma_custas_adversa']
+            texto = (
+                f"Pedido não acolhido (histórico, informativo): R$ {m['soma_danos']:,.2f}   -->   "
+                f"Custas pagas pela cliente: R$ {custas_cliente:,.2f}   -->   "
+                f"(+) Honorários à parte adversa (estim.): R$ {m['honorarios_estimados']:,.2f}   -->   "
+                f"(+) Custas [ADVERSA] a reembolsar: R$ {m['soma_custas_adversa']:,.2f}"
+            )
+        elif m["modo"] == "QUEBRA_ACORDO":
             texto = (
                 f"Crédito Base Pendente: R$ {m['credito_principal']:,.2f}   -->   "
                 f"(+) Custas a Recuperar: R$ {m['soma_custas']:,.2f}   -->   "
@@ -966,7 +1028,10 @@ class NashDataEntryGUI:
             "Pagamento Voluntário 15d": "Não se aplica", "Valor Pagamento Parcial (R$)": "", nash.CAMPO_DATA_PAGAMENTO_PARCIAL: "",
             "Fazenda Pública": "Não", "Honorários Sucumbência (%)": "10", "Honorários Fixos (R$)": "",
             "Base Honorários": "CONDENAÇÃO", "Valor Causa Original": "", "Data Propositura": "",
-            "Proporção Honorários (%)": "100%", "Proporção Custas (%)": "100%"
+            "Proporção Honorários (%)": "100%", "Proporção Custas (%)": "100%",
+            ops.CAMPO_DESFECHO: list(ops.OPCOES_DESFECHO)[0], ops.CAMPO_REGRA: self.opcoes_regras[0],
+            ops.CAMPO_JUROS_HONORARIOS: list(ops.OPCOES_JUROS_HONORARIOS)[0], ops.CAMPO_DATA_INTIMACAO: "",
+            ops.CAMPO_MAJORACAO: "", ops.CAMPO_JG_CLIENTE: ops.OPCOES_JG_CLIENTE[0]
         }
         for k, v in defaults_limpos.items():
             if k in self.vars_param:
@@ -1259,6 +1324,7 @@ class NashDataEntryGUI:
     def _carregar_workbook_na_tela(self, caminho, silencioso=False):
         wb = load_workbook(caminho, data_only=True)
 
+        modo_salvo = ""
         if 'Parametros' in wb.sheetnames:
             ws = wb['Parametros']
             for row in ws.iter_rows(values_only=True):
@@ -1267,7 +1333,13 @@ class NashDataEntryGUI:
                     valor = row[1] if len(row) > 1 and row[1] is not None else ""
                     if isinstance(valor, datetime):
                         valor = valor.strftime("%d/%m/%Y")
-                    if chave in self.vars_param:
+                    if chave == ops.CAMPO_MODO:
+                        modo_salvo = str(valor).strip()
+                    elif chave == ops.CAMPO_REGRA:
+                        # O template grava só o código (R1...R7); a tela mostra o rótulo completo.
+                        val_str = str(valor)
+                        self.vars_param[chave].set(next((o for o in self.opcoes_regras if val_str and o.startswith(val_str)), val_str))
+                    elif chave in self.vars_param:
                         self.vars_param[chave].set(str(valor))
 
         def carregar_tree(sheet_name, tree_widget, cols_esperadas):
@@ -1316,6 +1388,10 @@ class NashDataEntryGUI:
         val_conf_carregado = self._parse_moeda_ui(self.vars_acordo.get("Valor Original Confessado (Sem Desconto)", tk.StringVar()).get())
         if val_conf_carregado > 0 or len(self.tree_acordo_pagas.get_children()) > 0:
             self.modo_calculo.set("QUEBRA_ACORDO")
+            self.aplicar_modo_calculo()
+        # Templates a partir da v4.7.0 gravam o modo escolhido; ele prevalece sobre a dedução acima.
+        if modo_salvo in ("SENTENCA", "EXECUCAO_EXTRA", "QUEBRA_ACORDO", ops.MODO_SUCUMBENCIA):
+            self.modo_calculo.set(modo_salvo)
             self.aplicar_modo_calculo()
 
         self.root.after(100, self.atualizar_dashboard)
@@ -1388,7 +1464,7 @@ class NashDataEntryGUI:
                 for col_idx, val in enumerate(tree_widget.item(item, 'values'), 1):
                     ws.cell(row=row_idx, column=col_idx, value=val).border = borda
 
-        salvar_params('Parametros', self.vars_param)
+        salvar_params('Parametros', {**self.vars_param, ops.CAMPO_MODO: self.modo_calculo})
         salvar_tree('Danos', self.tree_danos, ['ID / Folha', 'Descrição', 'Data Desembolso', 'Valor Histórico', 'Regra', 'Data Juros', 'Valor Pedido Inicial', 'Data do Pedido'])
         salvar_tree('Custas', self.tree_custas, ['ID / Folha', 'Descrição', 'Data Desembolso', 'Valor Histórico'])
         salvar_tree('Deducoes', self.tree_deducoes, ['ID / Folha', 'Data bloqueio/deposito', 'Valor'])
@@ -1433,7 +1509,9 @@ class NashDataEntryGUI:
         """
         try:
             m = snapshot["metricas"]
-            total_s = m["soma_sunk"]
+            modo_sucumbencia = m["modo"] == ops.MODO_SUCUMBENCIA
+            # No modo 4 as custas da cliente já entram na perda; contá-las como sunk cost seria dupla contagem.
+            total_s = 0.0 if modo_sucumbencia else m["soma_sunk"]
             total_c = max(0.0, float(resultado_motor.get("total_custas_atualizado", m["soma_custas"])) - m["soma_sunk_superveniente"])
             dados = {
                 "versao_nash": getattr(nash, "__version__", ""),
@@ -1449,6 +1527,10 @@ class NashDataEntryGUI:
                 "atuacao": snapshot["atuacao"],
                 "valor_evitado": round(float(resultado_motor.get("valor_evitado_analytics", 0.0)), 2),
             }
+            if modo_sucumbencia:
+                dados[analytics_nash.CAMPO_RESULTADO] = str(resultado_motor.get(analytics_nash.CAMPO_RESULTADO, ""))
+                for campo in (analytics_nash.CAMPO_PERDA, analytics_nash.CAMPO_PERDA_SUSPENSA, analytics_nash.CAMPO_PRETENSAO):
+                    dados[campo] = round(analytics_nash.valor_monetario(resultado_motor, campo), 2)
             analytics_nash.gravar_registro(dados, getpass.getuser())
             self._sincronizar_analytics_background()
             if hasattr(self, "tree_analytics"):
@@ -1618,7 +1700,13 @@ class NashDataEntryGUI:
         )
         self.lbl_total_evitado.pack(side="left", expand=True, fill="both", padx=2)
 
-        # Vermelho (Prejuízo)
+        # Vermelho (Prejuízo): perda nas improcedências/extinções do polo ativo (modo 4)
+        self.lbl_total_perda = tk.Label(
+            self.frame_cards, text="Perda (Sucumbência)\nR$ 0,00",
+            font=("Arial", 11, "bold"), bg="#FEF2F2", fg="#DC2626", padx=10, pady=10, relief="groove"
+        )
+        self.lbl_total_perda.pack(side="left", expand=True, fill="both", padx=2)
+
         self.lbl_total_sunk = tk.Label(
             self.frame_cards, text="Sunk Cost\nR$ 0,00",
             font=("Arial", 11, "bold"), bg="#FEF2F2", fg="#DC2626", padx=10, pady=10, relief="groove"
@@ -1632,7 +1720,7 @@ class NashDataEntryGUI:
         )
         self.lbl_total_processos.pack(side="left", expand=True, fill="both", padx=2)
 
-        colunas = ("data", "usuario", "tipo", "processo", "creditos", "evitado", "custas", "sunk", "honorarios")
+        colunas = ("data", "usuario", "tipo", "processo", "creditos", "evitado", "perda", "custas", "sunk", "honorarios")
         self.tree_analytics = ttk.Treeview(self.aba_dashboard_admin, columns=colunas, show="headings", height=14)
 
         self.tree_analytics.heading("data", text="Última Data")
@@ -1641,6 +1729,7 @@ class NashDataEntryGUI:
         self.tree_analytics.heading("processo", text="Processo")
         self.tree_analytics.heading("creditos", text="Crédito (A)")
         self.tree_analytics.heading("evitado", text="Êxito (R)")
+        self.tree_analytics.heading("perda", text="Perda (Suc.)")
         self.tree_analytics.heading("custas", text="Custas (Rec)")
         self.tree_analytics.heading("sunk", text="Sunk Cost")
         self.tree_analytics.heading("honorarios", text="Honorários")
@@ -1651,6 +1740,7 @@ class NashDataEntryGUI:
         self.tree_analytics.column("processo", width=140, anchor="center")
         self.tree_analytics.column("creditos", width=100, anchor="center")
         self.tree_analytics.column("evitado", width=100, anchor="center")
+        self.tree_analytics.column("perda", width=100, anchor="center")
         self.tree_analytics.column("custas", width=95, anchor="center")
         self.tree_analytics.column("sunk", width=95, anchor="center")
         self.tree_analytics.column("honorarios", width=115, anchor="center")
@@ -1696,6 +1786,8 @@ class NashDataEntryGUI:
         total_creditos = 0.0
         total_evitado = 0.0
         total_honorarios = 0.0
+        total_perda = 0.0
+        total_perda_suspensa = 0.0
         total_calc = len(processos_unicos)
 
         itens_ordenados = sorted(processos_unicos.values(), key=lambda x: x["data_hora"], reverse=True)
@@ -1706,6 +1798,7 @@ class NashDataEntryGUI:
             sunk_val = float(dados.get("total_sunk", 0.0) or 0.0)
             creditos_val = float(dados.get("total_creditos", 0.0) or 0.0)
             evitado_val = float(dados.get("valor_evitado", 0.0) or 0.0)
+            perda_val, perda_susp_val = analytics_nash.perda_sucumbencia(dados)
 
             if "total_honorarios" in dados and dados.get("total_honorarios") is not None:
                 hon_val = float(dados.get("total_honorarios", 0.0) or 0.0)
@@ -1719,11 +1812,14 @@ class NashDataEntryGUI:
             total_creditos += creditos_val
             total_evitado += evitado_val
             total_honorarios += hon_val
+            total_perda += perda_val
+            total_perda_suspensa += perda_susp_val
 
             custas_str = self._formatar_brl(custas_val)
             sunk_str = self._formatar_brl(sunk_val)
             creditos_str = self._formatar_brl(creditos_val)
             evitado_str = self._formatar_brl(evitado_val)
+            perda_str = self._formatar_brl(perda_val) + (f" (+{self._formatar_brl(perda_susp_val)} susp.)" if perda_susp_val > 0 else "")
             perc_txt = str(dados.get("percentual_honorarios", "")).strip()
             if perc_txt and not perc_txt.endswith("%") and perc_txt != "Fixos":
                 perc_txt += "%"
@@ -1741,6 +1837,7 @@ class NashDataEntryGUI:
                 proc_exibicao,
                 creditos_str,
                 evitado_str,
+                perda_str,
                 custas_str,
                 sunk_str,
                 hon_str
@@ -1750,6 +1847,10 @@ class NashDataEntryGUI:
         self.lbl_total_sunk.config(text=f"Sunk Cost\n{self._formatar_brl(total_sunk)}")
         self.lbl_total_creditos.config(text=f"Crédito (Autor)\n{self._formatar_brl(total_creditos)}")
         self.lbl_total_evitado.config(text=f"Êxito (Réu)\n{self._formatar_brl(total_evitado)}")
+        texto_perda = f"Perda (Sucumbência)\n{self._formatar_brl(total_perda)}"
+        if total_perda_suspensa > 0:
+            texto_perda += f"\n+ {self._formatar_brl(total_perda_suspensa)} suspensos (JG)"
+        self.lbl_total_perda.config(text=texto_perda)
         self.lbl_total_honorarios.config(text=f"Honorários\n{self._formatar_brl(total_honorarios)}")
         self.lbl_total_processos.config(text=f"Cálculos Realizados\n{total_calc}")
 
@@ -1803,6 +1904,7 @@ class NashDataEntryGUI:
                 txt_processos = self.lbl_total_processos.cget("text").replace("\n", ": ")
                 txt_creditos = self.lbl_total_creditos.cget("text").replace("\n", ": ")
                 txt_evitado = self.lbl_total_evitado.cget("text").replace("\n", ": ")
+                txt_perda = self.lbl_total_perda.cget("text").replace("\n", ": ")
                 txt_custas = self.lbl_total_custas.cget("text").replace("\n", ": ")
                 txt_sunk = self.lbl_total_sunk.cget("text").replace("\n", ": ")
                 txt_hon = self.lbl_total_honorarios.cget("text").replace("\n", ": ")
@@ -1814,6 +1916,7 @@ class NashDataEntryGUI:
                     f"🔹 {txt_processos}\n"
                     f"🔵 {txt_creditos}\n"
                     f"🟢 {txt_evitado}\n"
+                    f"🔴 {txt_perda}\n"
                     f"🔵 {txt_custas}\n"
                     f"🔴 {txt_sunk}\n"
                     f"🔵 {txt_hon}"

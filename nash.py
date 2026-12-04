@@ -10,7 +10,7 @@ import subprocess
 import re
 from pathlib import Path
 
-__version__ = "4.6.7"
+__version__ = "4.7.0"
 
 # --- VARIÁVEIS GLOBAIS PARA LAZY LOADING ---
 pd = None
@@ -503,6 +503,16 @@ def executar_nash(caminho_entrada, arquivo_saida):
         return val
 
     data_calculo = pd.Timestamp.today()
+
+    # Modo 4 (sucumbência do cliente): cálculo em módulo próprio (docs/decisoes/0001). O motor é
+    # passado como parâmetro para evitar import circular e funcionar também via linha de comando.
+    if str(get_param('Modo de Cálculo', '')).strip().upper() == 'SUCUMBENCIA_CLIENTE':
+        import sucumbencia
+        try:
+            return sucumbencia.executar(xls, get_param, caminho_entrada, arquivo_saida, tabela_tjmg,
+                                        sys.modules[__name__], data_calculo)
+        except sucumbencia.EntradaSucumbenciaError as e:
+            raise EntradaInvalidaError(str(e)) from e
 
     tem_acordo = False
     df_acordo = pd.DataFrame()

@@ -48,6 +48,34 @@ Para atualizar um cálculo antigo, clique em **"📂 Importar Planilha Antiga"**
 
 ---
 
+## ⚖️ Modo 4 — Sucumbência do Cliente (v4.7.0)
+
+Para quando a cliente está no **polo ativo** e perde: improcedência (art. 487, I, CPC) ou extinção sem resolução de mérito (art. 485, CPC), total ou só em relação a um dos réus. O modo não se aplica ao polo passivo.
+
+**Como preencher:**
+1. Em "PASSO 1", escolha **4. Sucumbência do Cliente**. A atuação fica travada em AUTOR, e o art. 523 e os juros de custas do modo 1 ficam desligados.
+2. Preencha:
+   - Valor da Causa e Data da Propositura (ou Honorários Fixos e Data da Sentença);
+   - percentual de honorários e, se houver, a majoração recursal (o teto de 20% é verificado);
+   - Desfecho e Regra de Atualização;
+   - termo dos juros dos honorários (trânsito em julgado ou intimação para pagamento) e a data correspondente;
+   - se a cliente tem justiça gratuita.
+3. **Aba 3 (Custas):** lance as custas pagas pela cliente. Custas que a parte adversa adiantou e a cliente deve reembolsar levam `[ADVERSA]` na descrição.
+4. **Aba 2 (opcional):** os pedidos não acolhidos. Entram no laudo só como informação, fora do total.
+5. **Extinção parcial:** use "Proporção Honorários (%)" para a parcela do valor da causa atribuível ao réu excluído.
+
+**Resultado:** o laudo "Demonstrativo de Sucumbência do Cliente" separa:
+- (a) as custas pagas pela cliente;
+- (b) o devido à parte adversa (honorários + custas `[ADVERSA]`), com a exigibilidade suspensa por 5 anos se a cliente tiver justiça gratuita (art. 98, §3º, CPC);
+- (c) a pretensão não acolhida, informativa.
+
+Se a data do termo dos juros ainda não ocorreu, o cálculo sai só com correção, e o laudo diz isso. Esse cenário serve para avaliar se vale recorrer.
+
+**Limitações conhecidas do modo 4:**
+- A majoração recursal só é aceita em percentual. Com honorários fixos, informe o valor já majorado.
+- Contra a Fazenda Pública, o teto verificado é o geral de 20%. As faixas do art. 85, §3º, CPC não são aplicadas automaticamente.
+- Nas regras com Selic (R2, R3 e R5), o fator muda de natureza quando os juros começam, porque a Selic engloba correção e juros (ver `docs/decisoes/0001`).
+
 ## 📊 Painel Gerencial e Pasta de Rede (v4.6.4)
 
 Cada cálculo concluído gera um registro (JSON) com os totais: créditos, custas a recuperar, custas irrecuperáveis por justiça gratuita, honorários e êxito. O painel "Dashboard (Admin)" consolida os registros de todas as máquinas.
@@ -56,7 +84,7 @@ Cada cálculo concluído gera um registro (JSON) com os totais: créditos, custa
 
 **Funcionamento:** o registro é gravado em `~/.nash_analytics` (cópia local) e copiado para `<pasta de rede>/<usuário>/`. Se a rede estiver fora do ar, a cópia é feita na próxima abertura do programa. Um registro apagado pelo administrador na rede não é reenviado.
 
-**Dados tratados (LGPD):** número do processo, usuário da máquina, tipo de ação, base e percentual de honorários e valores agregados. Nomes de cliente e de parte adversa **não** são gravados; registros antigos que os continham são regravados sem esses campos ao serem enviados à rede. A finalidade é a gestão financeira interna do escritório. **Prazo de retenção: a definir** (pendente).
+**Dados tratados (LGPD):** número do processo, usuário da máquina, tipo de ação, base e percentual de honorários e valores agregados. No modo 4, também o desfecho (improcedência ou extinção) e os valores agregados da perda (exigível, suspensa e pretensão não acolhida). Nomes de cliente e de parte adversa **não** são gravados; registros antigos que os continham são regravados sem esses campos ao serem enviados à rede. A finalidade é a gestão financeira interna do escritório. **Prazo de retenção: a definir** (pendente).
 
 ## 💻 Instruções para Desenvolvedores e Equipe Técnica
 
@@ -94,7 +122,14 @@ Plaintext
 │   └── cache_bcb.csv            # Cache dinâmico (Fallback) da API do Banco Central
 ├── interface_v3.py              # Interface Gráfica de Usuário (Tkinter) e gestão de abas
 ├── nash.py                      # Motor Matemático Central (Lógica contábil e jurídica)
+├── sucumbencia.py               # Modo 4: sucumbência do cliente (cálculo e laudo)
+├── opcoes_sucumbencia.py        # Nomes de campos do modo 4, compartilhados com a interface
+├── analytics_nash.py            # Registro e consolidação dos indicadores do escritório
 ├── test_nash.py                 # Suíte de testes unitários (pytest)
+├── test_sucumbencia.py          # Testes do modo 4 (casos de referência com índices sintéticos)
+├── test_analytics_nash.py       # Testes do registro gerencial
+├── docs/decisoes/               # Registros de decisões de arquitetura
+├── CHANGELOG.md                 # Mudanças por versão
 ├── dr_nash.ico                  # Ícone nativo da aplicação para executáveis
 ├── requirements.txt             # Dependências fixadas de ecossistema
 └── README.md                    # Documentação Oficial

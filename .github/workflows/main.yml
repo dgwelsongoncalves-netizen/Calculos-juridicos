@@ -34,11 +34,11 @@ jobs:
 
       - name: Validar sintaxe do Python antes de compilar
         run: |
-          python -m py_compile nash.py interface_v3.py
+          python -m py_compile nash.py interface_v3.py analytics_nash.py sucumbencia.py opcoes_sucumbencia.py
 
       - name: Fabricar o aplicativo Windows (OneFile)
         run: |
-          pyinstaller --noconfirm --windowed --onefile --name "nash" --icon=dr_nash.ico --add-data "dr_nash.ico;." interface_v3.py
+          pyinstaller --noconfirm --windowed --onefile --name "nash" --icon=dr_nash.ico --add-data "dr_nash.ico;." --hidden-import sucumbencia interface_v3.py
 
       - name: Compilar o Instalador (Inno Setup)
         run: iscc gerador_nash.iss

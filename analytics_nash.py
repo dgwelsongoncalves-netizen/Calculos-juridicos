@@ -11,6 +11,10 @@ O painel do administrador lê as duas fontes. Isso substitui o envio semanal por
 Telegram, que dependia de um token ausente nas máquinas instaladas (o .env não vai no
 instalador).
 
+Desde a v4.7.0, os cálculos do modo 4 (sucumbência do cliente) gravam também o desfecho
+(`resultado`) e os valores agregados da perda (ver CAMPOS_SUCUMBENCIA). Nesse modo, créditos,
+custas a recuperar e honorários a receber são gravados como zero, para não inflar os recebíveis.
+
 LGPD (minimização): o JSON não guarda nome de cliente nem de parte adversa. Guarda apenas o
 número do processo (para identificar o caso e evitar contagem dupla) e valores agregados.
 """
@@ -39,6 +43,13 @@ CAMPOS_PESSOAIS_LEGADOS = ("cliente", "adversa")
 # Lista dos arquivos já enviados à rede. Impede que um registro apagado pelo administrador
 # na rede seja copiado de novo pela máquina de origem.
 ARQUIVO_CONTROLE_ENVIO = PASTA_LOCAL / ".enviados_rede.txt"
+
+# Campos do modo sucumbência do cliente (v4.7.0). Registros anteriores não os têm: valem zero.
+CAMPO_RESULTADO = "resultado"
+CAMPO_PERDA = "perda_sucumbencia"          # perda exigível: custas da cliente + devido à parte adversa
+CAMPO_PERDA_SUSPENSA = "perda_suspensa"    # devido à parte adversa com exigibilidade suspensa (JG, art. 98, §3º, CPC)
+CAMPO_PRETENSAO = "pretensao_nao_acolhida" # informativo, fora da perda
+CAMPOS_SUCUMBENCIA = (CAMPO_RESULTADO, CAMPO_PERDA, CAMPO_PERDA_SUSPENSA, CAMPO_PRETENSAO)
 
 log = logging.getLogger("nash.analytics")
 
@@ -216,3 +227,16 @@ def excluir_registros(filtro, pasta_rede: Path | None = None) -> int:
             log.warning("evento=excluir_registro resultado=falha arquivo=%s erro=%s", caminho.name, type(erro).__name__)
     log.info("evento=excluir_registros resultado=ok apagados=%d", apagados)
     return apagados
+
+
+def valor_monetario(dados: dict, campo: str) -> float:
+    """Lê um campo numérico do registro. Ausente, vazio ou ilegível vale 0.0 (registros antigos)."""
+    try:
+        return float(dados.get(campo) or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def perda_sucumbencia(dados: dict) -> tuple[float, float]:
+    """Devolve (perda exigível, perda com exigibilidade suspensa) de um registro."""
+    return valor_monetario(dados, CAMPO_PERDA), valor_monetario(dados, CAMPO_PERDA_SUSPENSA)
