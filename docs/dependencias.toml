@@ -1,0 +1,25 @@
+# Política de dependências do Nash System
+#
+# Lido por auditoria_dependencias.py. Todo pacote que não estiver na versão mais recente do
+# PyPI precisa de uma entrada em [justificativas]; sem ela, a auditoria registra PENDÊNCIA.
+#
+# Campos de cada justificativa (todos obrigatórios):
+#   versao      versão mantida. Se o pacote mudar de versão, a justificativa deixa de valer
+#               e precisa ser revista.
+#   categoria   incompatibilidade | bug | bloqueado-por-dependencia | aguardando-teste
+#   motivo      por que não atualizar: erro observado, issue, pacote que bloqueia etc.
+#   revisar_em  data limite (AAAA-MM-DD, sem aspas). Depois dela a justificativa vence.
+#
+# Justificativa não silencia vulnerabilidade: CVE conhecida sempre aparece como CRÍTICO.
+
+[ferramentas]
+# Pacotes de desenvolvimento e build. Não são importados pelo código do sistema, e por isso
+# não devem ser apontados como "sem uso".
+pacotes = ["pytest", "pyinstaller", "pip-audit"]
+
+[justificativas.tenacity]
+versao = "9.1.4"
+categoria = "bloqueado-por-dependencia"
+motivo = """google-genai 3.7.0 exige tenacity < 9.2.0 (metadados do pacote). Atualizar quando
+uma versão nova do google-genai liberar o tenacity 9.2."""
+revisar_em = 2027-02-07

@@ -25,6 +25,8 @@ Processos_Entrada/*
 
 # Ignorar arquivos de log locais do sistema
 *.log
+*.log.*
+logs/
 dist/
 build/
 Instalador_Final/

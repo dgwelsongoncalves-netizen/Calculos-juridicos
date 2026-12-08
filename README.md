@@ -91,8 +91,11 @@ Cada cálculo concluído gera um registro (JSON) com os totais: créditos, custa
 ## 💻 Instruções para Desenvolvedores e Equipe Técnica
 
 ### Instalação de Dependências
+Python 3.15 (o mesmo da CI).
+
 ```bash
-pip install -r requirements.txt
+python3.15 -m venv venv
+venv/bin/pip install -r requirements.txt
 
 (Dependências principais: pandas, openpyxl, python-bcb, pytest para a suíte de testes)
 Execução em Ambiente de Desenvolvimento
@@ -116,6 +119,26 @@ Bash
 
 pyinstaller --noconfirm --windowed --onefile --name "nash" --icon=dr_nash.ico --add-data "dr_nash.ico;." interface_v3.py
 
+### Auditoria das bibliotecas de terceiros (cadeia de suprimentos)
+
+O script `auditoria_dependencias.py` confere as bibliotecas instaladas no `venv`:
+
+1. **Fixação:** toda linha do `requirements.txt` usa `==` e o ambiente tem exatamente essa versão.
+2. **Integridade:** o SHA-256 de cada arquivo instalado bate com o registrado na instalação (arquivo `RECORD` do pacote).
+3. **Uso real:** aponta import sem pacote instalado e pacote declarado que ninguém usa.
+4. **Vulnerabilidades:** roda o `pip-audit` (base PyPA/OSV).
+5. **Versões:** todo pacote fora da versão mais recente precisa de justificativa em `docs/dependencias.toml` (categoria, motivo, versão e data de revisão). Justificativa vencida ou escrita para outra versão volta a ser pendência.
+
+```bash
+venv/bin/python auditoria_dependencias.py            # completa (consulta PyPI e OSV)
+venv/bin/python auditoria_dependencias.py --offline  # só as verificações 1 a 3
+venv/bin/python -m pytest test_auditoria_dependencias.py
+```
+
+As etapas 4 e 5 enviam ao PyPI e à base OSV apenas nomes e versões de pacotes públicos. Saída: código 0 (sem pendências), 1 (crítico ou pendência), 2 (erro). O log fica em `logs/auditoria_dependencias.log` (rotação: 5 arquivos de 1 MB) e o relatório JSON em `Relatorios_Auditoria/`, com versão do script, commit e hashes do `requirements.txt` e do `docs/dependencias.toml`. Não há dados pessoais nesses arquivos.
+
+**Limitações:** a verificação de integridade detecta arquivo alterado *depois* da instalação, mas não um pacote que já veio malicioso do PyPI (o `RECORD` vem dentro do próprio pacote). Para isso é preciso instalar com hashes conferidos (`pip install --require-hashes`), o que ainda não está adotado. Ver `docs/decisoes/0004-politica-de-dependencias.md`.
+
 📂 Estrutura do Repositório (v4.1)
 Plaintext
 
@@ -131,6 +154,8 @@ Plaintext
 ├── test_sucumbencia.py          # Testes do modo 4 (casos de referência com índices sintéticos)
 ├── test_analytics_nash.py       # Testes do registro gerencial
 ├── docs/decisoes/               # Registros de decisões de arquitetura
+├── docs/dependencias.toml       # Justificativas de versões mantidas (auditoria de dependências)
+├── auditoria_dependencias.py    # Auditoria das bibliotecas de terceiros
 ├── CHANGELOG.md                 # Mudanças por versão
 ├── dr_nash.ico                  # Ícone nativo da aplicação para executáveis
 ├── requirements.txt             # Dependências fixadas de ecossistema

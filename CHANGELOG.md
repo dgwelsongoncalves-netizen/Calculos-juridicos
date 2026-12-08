@@ -1,5 +1,23 @@
 # Changelog
 
+## [Não publicado]
+
+### Adicionado
+- `auditoria_dependencias.py`: auditoria das bibliotecas de terceiros. Confere a fixação de versões, a integridade dos arquivos instalados (SHA-256 contra o `RECORD`), os imports sem pacote e os pacotes sem uso, as vulnerabilidades conhecidas (pip-audit) e as versões desatualizadas sem justificativa.
+- `docs/dependencias.toml`: justificativas de versões mantidas, com categoria, motivo e data de revisão.
+- Decisão 0004: política de dependências.
+
+### Alterado
+- `requirements.txt` refeito: 67 pacotes, todos fixados com `==` e na versão mais recente, exceto `tenacity` (justificado). Pacotes só do Windows fixados com marcador de plataforma.
+- Substituído o `google-generativeai` (descontinuado pelo Google) pelo `google-genai`, que o `leitor_processos.py` já usava mas não estava instalado.
+- CI: actions fixadas por SHA (checkout v7.0.1, setup-python v7.1.0, action-gh-release v3.0.5), `pip` fixado, Python 3.15, permissão de escrita restrita ao job e auditoria de dependências antes do build.
+
+### Removido
+- Pacotes sem uso no código: `weasyprint`, `pypdf`, `xlrd`, `odfpy`, `websockets`, `brotli`, `zopfli`, `distro` e as dependências que só eles traziam.
+
+### Segurança
+- `filelock` 4.2.4, com 30 vulnerabilidades conhecidas, substituído pela 4.3.3.
+
 ## [4.7.1] - 2026-12-04
 
 ### Adicionado
