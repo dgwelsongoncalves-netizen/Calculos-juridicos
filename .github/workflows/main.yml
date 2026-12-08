@@ -11,6 +11,10 @@ name: Gerar Instalador Windows
 on:
   push:
     branches: [ "main", "master" ]
+    # A tabela mensal do TJMG é baixada pelo programa já instalado (nash.py), então
+    # atualizá-la não exige instalador novo. Um push que traga também código roda o build.
+    paths-ignore:
+      - "Tabelas_Oficiais/**"
   workflow_dispatch:
 
 permissions:
@@ -46,11 +50,11 @@ jobs:
 
       - name: Validar sintaxe do Python antes de compilar
         run: |
-          python -m py_compile nash.py interface_v3.py analytics_nash.py sucumbencia.py opcoes_sucumbencia.py
+          python -m py_compile nash.py interface_v3.py analytics_nash.py sucumbencia.py opcoes_sucumbencia.py tabela_tjmg.py
 
       - name: Fabricar o aplicativo Windows (OneFile)
         run: |
-          pyinstaller --noconfirm --windowed --onefile --name "nash" --icon=dr_nash.ico --add-data "dr_nash.ico;." --hidden-import sucumbencia interface_v3.py
+          pyinstaller --noconfirm --windowed --onefile --name "nash" --icon=dr_nash.ico --add-data "dr_nash.ico;." --hidden-import sucumbencia --hidden-import tabela_tjmg interface_v3.py
 
       - name: Compilar o Instalador (Inno Setup)
         run: iscc gerador_nash.iss

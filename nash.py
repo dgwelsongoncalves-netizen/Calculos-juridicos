@@ -10,7 +10,7 @@ import subprocess
 import re
 from pathlib import Path
 
-__version__ = "4.7.1"
+__version__ = "4.7.2"
 
 # --- VARIÁVEIS GLOBAIS PARA LAZY LOADING ---
 pd = None
@@ -60,27 +60,67 @@ logging.basicConfig(filename=ARQUIVO_LOG, level=logging.INFO, format="%(asctime)
 logging.info(f"--- Nash System v{__version__} Iniciado ---")
 
 # --- 2. CARREGAMENTO E SINCRONIZAÇÃO DE DADOS ---
-def sincronizar_tabela_tjmg_github(forcar=False):
-    """Baixa a tabela_tjmg.xlsx direto do GitHub para a máquina local sem precisar reinstalar o .exe."""
+URL_RAW_TJMG_SHA256 = URL_RAW_TJMG + ".sha256"
+# Marca da última consulta ao GitHub: evita baixar a tabela a cada cálculo enquanto o TJMG
+# ainda não publicou a do mês (ela sai na segunda quinzena).
+ARQUIVO_TJMG_ULTIMA_CONSULTA = PASTA_TABELAS / '.tjmg_ultima_consulta'
+INTERVALO_CONSULTA_TJMG_S = 6 * 3600
+TIMEOUT_DOWNLOAD_TJMG_S = 6
+
+
+def _tjmg_precisa_consultar(forcar):
+    """Consulta o GitHub se a cópia local não vale para o mês corrente (no máximo a cada 6 h).
+
+    Usa a validade escrita na própria tabela ("Tabela Válida para: <MÊS> DE <ANO>"), e não a
+    data do arquivo: assim a tabela publicada na segunda quinzena chega no mesmo mês.
+    """
+    import tabela_tjmg
+    import time
+    from datetime import date
+    if forcar:
+        return True
+    validade_local = tabela_tjmg.local_valid_for(ARQUIVO_TJMG)
+    if validade_local is None:
+        return True  # sem cópia local legível: tenta sempre
+    hoje = date.today()
+    if validade_local >= (hoje.year, hoje.month):
+        return False
+    if ARQUIVO_TJMG_ULTIMA_CONSULTA.exists():
+        return time.time() - ARQUIVO_TJMG_ULTIMA_CONSULTA.stat().st_mtime >= INTERVALO_CONSULTA_TJMG_S
+    return True
+
+
+def _baixar(url):
     import urllib.request
+    req = urllib.request.Request(url, headers={"User-Agent": "NashSystem-TableSync", "Cache-Control": "no-cache"})
+    with urllib.request.urlopen(req, timeout=TIMEOUT_DOWNLOAD_TJMG_S) as resp:
+        return resp.read()
+
+
+def sincronizar_tabela_tjmg_github(forcar=False):
+    """Baixa a tabela_tjmg.xlsx do GitHub para a máquina local sem precisar reinstalar o .exe.
+
+    Só substitui a cópia local se o arquivo baixado (1) tiver o SHA-256 publicado em
+    tabela_tjmg.xlsx.sha256 e (2) passar na validação de tabela_tjmg.accept_download: formato,
+    meses em sequência e todos os fatores históricos coerentes com a cópia local pela regra do
+    TJMG. Qualquer falha mantém a cópia local e fica registrada no log.
+    """
+    import tabela_tjmg
     try:
-        precisa_baixar = forcar or (not ARQUIVO_TJMG.exists())
-        if not precisa_baixar and ARQUIVO_TJMG.exists():
-            mod_time = pd.Timestamp.fromtimestamp(ARQUIVO_TJMG.stat().st_mtime)
-            hoje = pd.Timestamp.today()
-            if (mod_time.year, mod_time.month) < (hoje.year, hoje.month):
-                precisa_baixar = True
-
-        if not precisa_baixar:
+        if not _tjmg_precisa_consultar(forcar):
             return False
-
-        req = urllib.request.Request(URL_RAW_TJMG, headers={"User-Agent": "NashSystem-TableSync", "Cache-Control": "no-cache"})
-        with urllib.request.urlopen(req, timeout=6) as resp:
-            conteudo = resp.read()
-        if len(conteudo) > 5000:
-            ARQUIVO_TJMG.write_bytes(conteudo)
-            logging.info("Tabela TJMG sincronizada automaticamente a partir do GitHub.")
+        ARQUIVO_TJMG_ULTIMA_CONSULTA.touch()
+        conteudo = _baixar(URL_RAW_TJMG)
+        hash_publicado = _baixar(URL_RAW_TJMG_SHA256).decode("ascii").split()[0]
+        motivo = tabela_tjmg.accept_download(conteudo, hash_publicado, ARQUIVO_TJMG)
+        if motivo is None:
+            validade = tabela_tjmg.month_name(tabela_tjmg.local_valid_for(ARQUIVO_TJMG))
+            logging.info(f"[TJMG] tabela atualizada a partir do GitHub: valida_para={validade} sha256={hash_publicado}")
             return True
+        if motivo.startswith("sem novidade"):
+            logging.info(f"[TJMG] {motivo}; mantida a cópia local.")
+        else:
+            logging.warning(f"[TJMG] tabela baixada RECUSADA ({motivo}); mantida a cópia local.")
     except Exception as e:
         logging.warning(f"Não foi possível sincronizar tabela TJMG via GitHub (usando cópia local): {e}")
     return False

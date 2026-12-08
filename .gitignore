@@ -43,3 +43,6 @@ Relatorio_Exito**.json
 *.pdf
 *.xlsx
 !template_nash.xlsx
+# Marca local da última consulta à tabela do TJMG no GitHub (nash.py) e temporários da gravação
+Tabelas_Oficiais/.tjmg_ultima_consulta
+Tabelas_Oficiais/.tabela_tjmg.xlsx.*

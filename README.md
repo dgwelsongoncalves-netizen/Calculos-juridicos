@@ -119,6 +119,24 @@ Bash
 
 pyinstaller --noconfirm --windowed --onefile --name "nash" --icon=dr_nash.ico --add-data "dr_nash.ico;." interface_v3.py
 
+### Atualização mensal da tabela do TJMG
+
+O TJMG disponibiliza a tabela de fatores de atualização monetária a partir da segunda quinzena de cada mês. Depois de baixar a planilha (.xlsx) no portal do TJMG:
+
+```bash
+venv/bin/python atualizar_tabela_tjmg.py ~/Downloads/<planilha baixada>.xlsx
+```
+
+O script mostra o resumo (validade, mês acrescentado, conferência dos fatores) e pede confirmação. Depois grava a tabela, faz um commit só com ela e envia ao GitHub. Não é preciso editar código nem fazer commit à mão. Opções: `--sim` (sem confirmação) e `--sem-envio` (só o commit).
+
+O script recusa a planilha, sem alterar nada, quando:
+- o formato mudou (aba `Plan1`, cabeçalho `ANO | MÊS | ÍNDICE` na linha 9, que é onde o motor lê);
+- falta algum mês, ou a validade não corresponde ao último mês;
+- a tabela não é mais nova que a publicada;
+- algum fator histórico não bate com a regra do TJMG: a cada mês, todos os fatores antigos são multiplicados pelo fator do mês acrescentado e arredondados para 7 casas. Ver `tabela_tjmg.py` e a decisão 0005.
+
+As máquinas com o Nash instalado baixam a tabela nova sozinhas. Enquanto a cópia local não valer para o mês corrente, consultam o GitHub no máximo a cada 6 horas. Só aceitam o arquivo se o SHA-256 bater com `tabela_tjmg.xlsx.sha256` e se ele passar na mesma validação contra a cópia local. O envio da tabela não gera instalador novo. Cada publicação fica registrada em `Tabelas_Oficiais/historico_tjmg.csv` e em `logs/atualizar_tabela_tjmg.log`.
+
 ### Auditoria das bibliotecas de terceiros (cadeia de suprimentos)
 
 O script `auditoria_dependencias.py` confere as bibliotecas instaladas no `venv`:
@@ -144,6 +162,8 @@ Plaintext
 
 ├── Tabelas_Oficiais/
 │   ├── tabela_tjmg.xlsx         # Matriz oficial do TJMG (Atualizar mensalmente)
+│   ├── tabela_tjmg.xlsx.sha256  # Hash da tabela publicada (conferido pelo programa)
+│   ├── historico_tjmg.csv       # Histórico das publicações da tabela
 │   └── cache_bcb.csv            # Cache dinâmico (Fallback) da API do Banco Central
 ├── interface_v3.py              # Interface Gráfica de Usuário (Tkinter) e gestão de abas
 ├── nash.py                      # Motor Matemático Central (Lógica contábil e jurídica)
@@ -156,6 +176,8 @@ Plaintext
 ├── docs/decisoes/               # Registros de decisões de arquitetura
 ├── docs/dependencias.toml       # Justificativas de versões mantidas (auditoria de dependências)
 ├── auditoria_dependencias.py    # Auditoria das bibliotecas de terceiros
+├── atualizar_tabela_tjmg.py     # Publica a tabela mensal do TJMG (valida, commit e envio)
+├── tabela_tjmg.py               # Leitura e validação da tabela do TJMG
 ├── CHANGELOG.md                 # Mudanças por versão
 ├── dr_nash.ico                  # Ícone nativo da aplicação para executáveis
 ├── requirements.txt             # Dependências fixadas de ecossistema

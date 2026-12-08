@@ -1,13 +1,20 @@
 # Changelog
 
-## [Não publicado]
+## [4.7.2] - 2026-12-07
 
 ### Adicionado
+- **Atualização mensal da tabela do TJMG em um comando:** `atualizar_tabela_tjmg.py <planilha baixada>.xlsx` valida a planilha, grava, faz o commit só da tabela e envia ao GitHub. A validação confere o formato que o motor lê, a sequência dos meses, a validade ("Tabela Válida para") e cada fator histórico pela regra do TJMG (fator novo = fator antigo × fator do mês acrescentado, dentro do arredondamento de 7 casas). Uma alteração de 0,0001% em um único fator já é recusada.
+- `tabela_tjmg.py`: leitura e validação da tabela, compartilhadas pelo script e pelo motor.
+- `Tabelas_Oficiais/tabela_tjmg.xlsx.sha256` e `Tabelas_Oficiais/historico_tjmg.csv`: hash da tabela publicada e histórico das publicações.
+- Decisão 0005: publicação da tabela do TJMG.
 - `auditoria_dependencias.py`: auditoria das bibliotecas de terceiros. Confere a fixação de versões, a integridade dos arquivos instalados (SHA-256 contra o `RECORD`), os imports sem pacote e os pacotes sem uso, as vulnerabilidades conhecidas (pip-audit) e as versões desatualizadas sem justificativa.
 - `docs/dependencias.toml`: justificativas de versões mantidas, com categoria, motivo e data de revisão.
 - Decisão 0004: política de dependências.
 
 ### Alterado
+- **Sincronização da tabela do TJMG no programa instalado:** a tabela baixada do GitHub só substitui a cópia local se tiver o SHA-256 publicado e passar na mesma validação, comparada à cópia local. Antes bastava o arquivo ter mais de 5 KB. A gravação é atômica, ou seja, nunca fica uma tabela pela metade.
+- A decisão de baixar passou a usar a validade escrita na tabela, e não a data do arquivo. Antes, se o programa consultasse no início do mês, a tabela publicada na segunda quinzena só chegava no mês seguinte. Agora ele consulta, no máximo a cada 6 horas, enquanto a cópia local não vale para o mês corrente.
+- CI: um push que altere só `Tabelas_Oficiais/` não gera instalador novo.
 - `requirements.txt` refeito: 67 pacotes, todos fixados com `==` e na versão mais recente, exceto `tenacity` (justificado). Pacotes só do Windows fixados com marcador de plataforma.
 - Substituído o `google-generativeai` (descontinuado pelo Google) pelo `google-genai`, que o `leitor_processos.py` já usava mas não estava instalado.
 - CI: actions fixadas por SHA (checkout v7.0.1, setup-python v7.1.0, action-gh-release v3.0.5), `pip` fixado, Python 3.15, permissão de escrita restrita ao job e auditoria de dependências antes do build.
