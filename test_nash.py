@@ -406,3 +406,55 @@ def test_acordo_parcial_523_incide_sobre_restante(tmp_path, monkeypatch, mock_tj
     saldo_antes_523 = _linha(linhas, 'Atualização final')[6]
     assert _linha(linhas, 'Multa Art. 523, §2º')[6] == pytest.approx(saldo_antes_523 * 1.10, abs=0.02)
     assert _linha(linhas, 'Honorários Art. 523, §2º')[6] == pytest.approx(saldo_antes_523 * 1.20, abs=0.02)
+
+
+# --- COBERTURA DAS TAXAS DO BCB (cache local) ---
+# Regressão do laudo da R5 com "Fator Acumulado" 1,0000000 na fase 1: o cache do BCB tinha sido
+# sobrescrito por um cálculo com datas recentes (começava em 10/2024). Com a API fora do ar, o motor
+# leu esse cache e calculou a Selic de 2019 a 08/2024 como fator 1,0, sem avisar.
+SERIES_CACHE = ['SELIC', 'IPCA', 'TAXA_LEGAL', 'IPCA_E', 'POUPANCA']
+
+def _cache_sintetico(inicio, fim, valor=0.01):
+    datas = pd.date_range(inicio, fim, freq='MS', name='Date')
+    return pd.DataFrame({s: [valor] * len(datas) for s in SERIES_CACHE}, index=datas)
+
+@pytest.fixture
+def bcb_offline(tmp_path, monkeypatch):
+    """API do BCB indisponível (a importação da biblioteca falha) e cache num diretório temporário."""
+    import sys
+    monkeypatch.setitem(sys.modules, 'bcb', None)
+    arquivo = tmp_path / 'cache_bcb.csv'
+    monkeypatch.setattr(nash, 'ARQUIVO_CACHE_BCB', arquivo)
+    return arquivo
+
+def test_cache_truncado_recusa_calculo_em_vez_de_usar_fator_1(bcb_offline):
+    _cache_sintetico('2024-10-01', '2026-11-01').to_csv(bcb_offline)
+    with pytest.raises(Exception, match=r'(?s)todo o período.*SELIC.*01/2020 a 09/2024'):
+        nash.carregar_taxas_bcb(pd.to_datetime('2020-01-13'))
+
+def test_cache_completo_e_usado_quando_api_falha(bcb_offline):
+    _cache_sintetico('2019-01-01', '2026-11-01').to_csv(bcb_offline)
+    dados = nash.carregar_taxas_bcb(pd.to_datetime('2020-01-13'))
+    f_cm_1, _ = nash.calc_selic_leinova(dados, pd.to_datetime('2020-01-13'), pd.to_datetime('2024-10-15'), pd.to_datetime('2024-08-30'))
+    assert f_cm_1 == pytest.approx(1.01 ** 56)  # IPCA de 01/2020 a 08/2024: 56 meses a 1%
+
+def test_cache_com_mes_faltando_no_meio_e_recusado(bcb_offline):
+    df = _cache_sintetico('2019-01-01', '2026-11-01')
+    df.loc[pd.Timestamp('2022-05-01'), 'IPCA'] = float('nan')
+    df.to_csv(bcb_offline)
+    with pytest.raises(Exception, match=r'IPCA.*05/2022 a 05/2022'):
+        nash.carregar_taxas_bcb(pd.to_datetime('2020-01-13'))
+
+def test_cobertura_tolera_defasagem_de_publicacao():
+    # Data inicial posterior ao último IPCA publicado: nenhum mês é exigido, como antes.
+    dados = {s: _cache_sintetico('2019-01-01', '2026-10-01')[[s]] for s in SERIES_CACHE}
+    nash.verificar_cobertura_bcb(dados, pd.to_datetime('2026-12-05'), 'teste')
+
+def test_gravar_cache_mescla_sem_apagar_meses_antigos(bcb_offline):
+    _cache_sintetico('2019-01-01', '2026-10-01', valor=0.01).to_csv(bcb_offline)
+    nash._gravar_cache_bcb(_cache_sintetico('2024-10-01', '2026-11-01', valor=0.02))
+    gravado = pd.read_csv(bcb_offline, index_col=0, parse_dates=True)
+    assert gravado.index.min() == pd.Timestamp('2019-01-01')
+    assert gravado.index.max() == pd.Timestamp('2026-11-01')
+    assert gravado.loc['2019-06-01', 'SELIC'] == pytest.approx(0.01)  # mês antigo preservado
+    assert gravado.loc['2025-03-01', 'SELIC'] == pytest.approx(0.02)  # dado novo prevalece

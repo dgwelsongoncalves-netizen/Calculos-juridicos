@@ -1,5 +1,13 @@
 # Changelog
 
+## [4.7.3] - 2026-12-10
+
+### Corrigido
+- **R5 com "Fator Acumulado" 1,0000000 na fase 1 (Selic até 08/2024 não aplicada):** a cada consulta bem-sucedida à API do BCB, o cache local (`Tabelas_Oficiais/cache_bcb.csv`) era sobrescrito só com o período daquele cálculo. Depois de um cálculo com datas recentes, o cache passava a começar, por exemplo, em 10/2024. Se a API falhasse no cálculo seguinte, o motor usava esse cache e os meses ausentes entravam como fator 1,0, sem aviso: a Selic da fase 1 não era aplicada e o IPCA da fase 2 começava em 10/2024. O mesmo afetava as demais regras que usam Selic, IPCA, IPCA-E ou poupança.
+- O cache agora é mesclado: os meses já gravados são mantidos, e o dado novo prevalece no mesmo mês.
+- Antes de calcular, o motor confere se Selic, IPCA, IPCA-E e poupança têm todos os meses desde a data mais antiga do cálculo, venham da API ou do cache. Se faltar algum mês, o cálculo é recusado com mensagem que indica a série e os meses ausentes, em vez de gerar um laudo errado. A defasagem normal de publicação do IPCA no fim da série continua aceita.
+- Testes de regressão em `test_nash.py` (cache truncado, mês faltando no meio, defasagem de publicação e mesclagem do cache).
+
 ## [4.7.2] - 2026-12-07
 
 ### Adicionado

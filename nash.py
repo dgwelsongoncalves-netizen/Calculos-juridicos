@@ -10,7 +10,7 @@ import subprocess
 import re
 from pathlib import Path
 
-__version__ = "4.7.2"
+__version__ = "4.7.3"
 
 # --- VARIÁVEIS GLOBAIS PARA LAZY LOADING ---
 pd = None
@@ -138,6 +138,57 @@ def carregar_tjmg():
         return df[['DATA_REF', 'ÍNDICE']].set_index('DATA_REF')
     except Exception as e: raise Exception(f"Falha ao carregar tabela do TJMG:\n{e}")
 
+# Séries do BCB que os motores multiplicam ou somam mês a mês desde a data mais antiga do cálculo.
+# Um mês ausente numa delas não gera erro: o produto (ou a soma) apenas ignora o mês, ou seja,
+# o fator sai como 1,0. Por isso a cobertura delas é conferida antes de qualquer cálculo.
+# A TAXA_LEGAL (série 29543) fica de fora: só existe a partir de 08/2024 e os motores não a usam
+# (calculam a taxa legal como Selic - IPCA).
+SERIES_BCB_COBERTURA_OBRIGATORIA = ('SELIC', 'IPCA', 'IPCA_E', 'POUPANCA')
+
+class CoberturaBCBInsuficienteError(Exception):
+    """As taxas do BCB disponíveis não cobrem todo o período do cálculo."""
+
+def _mes_inicial(data):
+    return pd.to_datetime(f"{data.year}-{data.month:02d}-01")
+
+def verificar_cobertura_bcb(dados_bcb, data_minima, origem):
+    """Confere se cada série obrigatória tem todos os meses desde o mês de `data_minima` até o seu último mês disponível.
+
+    O fim das séries não é exigido porque o IPCA e o IPCA-E saem com defasagem de um ou dois meses,
+    e os motores já tratam o mês ainda não publicado. Lança CoberturaBCBInsuficienteError se faltar algum mês.
+    """
+    if pd.isna(data_minima): return
+    inicio = _mes_inicial(data_minima)
+    for serie in SERIES_BCB_COBERTURA_OBRIGATORIA:
+        meses = dados_bcb[serie].index
+        if len(meses) == 0:
+            raise CoberturaBCBInsuficienteError(f"{origem}: a série {serie} está vazia (o cálculo precisa dela desde {inicio:%m/%Y}).")
+        exigidos = pd.date_range(inicio, meses.max(), freq='MS')  # vazio se a série ainda não chegou ao mês inicial
+        faltantes = exigidos.difference(meses)
+        if len(faltantes) > 0:
+            raise CoberturaBCBInsuficienteError(
+                f"{origem}: a série {serie} não tem {len(faltantes)} mês(es) necessário(s) ao cálculo, "
+                f"de {faltantes.min():%m/%Y} a {faltantes.max():%m/%Y} (o cálculo precisa dela desde {inicio:%m/%Y}).")
+
+def _ler_cache_bcb():
+    df_cache = pd.read_csv(ARQUIVO_CACHE_BCB, index_col=0, parse_dates=True)
+    return {s: df_cache[[s]].dropna() for s in ('SELIC', 'IPCA', 'TAXA_LEGAL', 'IPCA_E', 'POUPANCA')}
+
+def _gravar_cache_bcb(df_novo):
+    """Mescla as taxas novas no cache local, sem apagar os meses que já estavam lá.
+
+    Antes o cache era sobrescrito só com o período do último cálculo. Um cálculo com datas recentes
+    deixava o cache começando, por exemplo, em 10/2024; se a API do BCB falhasse no cálculo seguinte,
+    os meses anteriores faltavam e a Selic da fase 1 da R5 saía com fator 1,0, sem nenhum aviso.
+    """
+    if ARQUIVO_CACHE_BCB.exists():
+        try:
+            df_antigo = pd.read_csv(ARQUIVO_CACHE_BCB, index_col=0, parse_dates=True)
+            df_novo = df_novo.combine_first(df_antigo)  # o dado novo prevalece no mesmo mês
+        except Exception as e_leitura:
+            logging.warning(f"Cache do BCB ilegível; será regravado só com a consulta atual: {e_leitura}")
+    df_novo.sort_index().to_csv(ARQUIVO_CACHE_BCB)
+
 def carregar_taxas_bcb(data_minima):
     try:
         from bcb import sgs
@@ -158,32 +209,36 @@ def carregar_taxas_bcb(data_minima):
         df_poup = sgs.get({'POUPANCA': 195}, start=str_data_inicio).resample('MS').first().apply(pd.to_numeric, errors='coerce').fillna(0) / 100.0
         df_poup.index = df_poup.index.to_period('M').to_timestamp()
         
+        dados = {'SELIC': df_selic, 'IPCA': df_ipca, 'TAXA_LEGAL': df_tl, 'IPCA_E': df_ipca_e, 'POUPANCA': df_poup}
+        verificar_cobertura_bcb(dados, data_minima, "API do Banco Central")
+
         try:
             PASTA_TABELAS.mkdir(parents=True, exist_ok=True)
-            df_cache = pd.concat([df_selic, df_ipca, df_tl, df_ipca_e, df_poup], axis=1)
-            df_cache.to_csv(ARQUIVO_CACHE_BCB)
+            _gravar_cache_bcb(pd.concat([df_selic, df_ipca, df_tl, df_ipca_e, df_poup], axis=1))
             logging.info("Cache das taxas do Banco Central atualizado com sucesso.")
         except Exception as e_cache:
             logging.warning(f"Não foi possível salvar o cache do BCB: {e_cache}")
-            
-        return {'SELIC': df_selic, 'IPCA': df_ipca, 'TAXA_LEGAL': df_tl, 'IPCA_E': df_ipca_e, 'POUPANCA': df_poup}
-        
+
+        logging.info(f"[BCB] taxas obtidas da API desde {str_data_inicio}.")
+        return dados
+
     except Exception as e:
-        if ARQUIVO_CACHE_BCB.exists():
-            try:
-                logging.info(f"Falha na API do BCB ({e}). Carregando taxas a partir do cache local.")
-                df_cache = pd.read_csv(ARQUIVO_CACHE_BCB, index_col=0, parse_dates=True)
-                return {
-                    'SELIC': df_cache[['SELIC']].dropna(),
-                    'IPCA': df_cache[['IPCA']].dropna(),
-                    'TAXA_LEGAL': df_cache[['TAXA_LEGAL']].dropna(),
-                    'IPCA_E': df_cache[['IPCA_E']].dropna(),
-                    'POUPANCA': df_cache[['POUPANCA']].dropna()
-                }
-            except Exception as e_cache_read:
-                raise Exception(f"Sem conexão com BCB e falha ao ler o cache de segurança.\nErro BCB: {e}\nErro Cache: {e_cache_read}")
-        else:
+        if not ARQUIVO_CACHE_BCB.exists():
             raise Exception(f"Sem conexão API do Banco Central e não há cache local disponível.\nDetalhe: {e}")
+        logging.info(f"Falha na API do BCB ({e}). Carregando taxas a partir do cache local.")
+        try:
+            dados = _ler_cache_bcb()
+        except Exception as e_cache_read:
+            raise Exception(f"Sem conexão com BCB e falha ao ler o cache de segurança.\nErro BCB: {e}\nErro Cache: {e_cache_read}")
+        try:
+            verificar_cobertura_bcb(dados, data_minima, "Cache local do BCB")
+        except CoberturaBCBInsuficienteError as e_cobertura:
+            # Calcular com meses faltando daria fatores 1,0 nesses meses, em silêncio. Melhor não gerar o laudo.
+            logging.error(f"[BCB] cálculo recusado: {e_cobertura}")
+            raise Exception(f"Não foi possível obter as taxas do Banco Central para todo o período do cálculo.\n"
+                            f"{e_cobertura}\nTente novamente quando a conexão com o BCB estiver disponível.\nErro BCB: {e}")
+        logging.info(f"[BCB] taxas obtidas do cache local; cobertura conferida desde {data_minima}.")
+        return dados
 
 # --- 3. MOTORES MATEMÁTICOS ---
 def obter_fator_tjmg(df_tjmg, data_inicio, data_fim):
