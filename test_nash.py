@@ -569,3 +569,36 @@ def test_taxas_sob_demanda_consulta_uma_vez_e_so_quando_lidas(monkeypatch):
     assert not taxas.consultado and consultas == []
     assert taxas['SELIC'] == 'selic' and taxas['IPCA'] == 'ipca'
     assert consultas == [pd.Timestamp('2017-01-01')] and taxas.consultado
+
+
+# --- TABELA DO TJMG: MÊS DE VALIDADE (v4.7.5) ---
+# Fonte da regra: tabela da Contadoria Judicial do TJMG ("Tabela Válida para: <MÊS>"), que termina
+# no mês anterior à validade. Conferência manual com INPC sintético: set. 0,82%; out. 0,22%.
+
+@pytest.fixture
+def tjmg_valida_para_novembro():
+    datas = pd.to_datetime(['2026-08-01', '2026-09-01', '2026-10-01'])
+    return pd.DataFrame({'ÍNDICE': [1.0104180, 1.0104180, 1.0022000]}, index=datas)
+
+@pytest.mark.parametrize('inicio, fim, esperado', [
+    ('2026-09-14', '2026-11-20', 1.0104180),            # até a validade: inclui o INPC de outubro
+    ('2026-10-05', '2026-11-20', 1.0022000),            # antes saía 1,0
+    ('2026-09-14', '2026-10-20', 1.0104180 / 1.0022),   # as duas pontas na tabela: não muda
+    ('2026-11-05', '2026-11-20', 1.0),                  # mesmo mês
+    ('2026-09-14', '2026-12-20', 1.0104180),            # tabela um mês atrasada: corrige até a validade
+])
+def test_fator_tjmg_inclui_o_ultimo_mes_da_tabela(tjmg_valida_para_novembro, inicio, fim, esperado):
+    fator = nash.obter_fator_tjmg(tjmg_valida_para_novembro, pd.Timestamp(inicio), pd.Timestamp(fim))
+    assert fator == pytest.approx(esperado, abs=1e-12)
+
+def test_tabela_tjmg_atrasada_um_mes_avisa_no_log(tjmg_valida_para_novembro, caplog):
+    nash.obter_fator_tjmg(tjmg_valida_para_novembro, pd.Timestamp('2026-09-14'), pd.Timestamp('2026-11-20'))
+    assert 'falta a correção' not in caplog.text
+    nash.obter_fator_tjmg(tjmg_valida_para_novembro, pd.Timestamp('2026-09-14'), pd.Timestamp('2026-12-20'))
+    assert 'falta a correção de 11/2026' in caplog.text
+
+def test_tabela_tjmg_atrasada_dois_meses_ou_sem_o_mes_inicial_gera_erro(tjmg_valida_para_novembro):
+    with pytest.raises(ValueError, match='defasada'):
+        nash.obter_fator_tjmg(tjmg_valida_para_novembro, pd.Timestamp('2026-09-14'), pd.Timestamp('2027-01-05'))
+    with pytest.raises(ValueError, match='07/2026'):
+        nash.obter_fator_tjmg(tjmg_valida_para_novembro, pd.Timestamp('2026-07-14'), pd.Timestamp('2026-11-20'))

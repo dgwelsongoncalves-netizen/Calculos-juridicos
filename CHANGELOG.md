@@ -1,5 +1,12 @@
 # Changelog
 
+## [4.7.5] - 2026-12-20
+
+### Corrigido
+- **Correção pela tabela do TJMG sem o último mês:** a tabela "válida para novembro" termina em outubro, e o fator do mês de validade é 1,0. Quando o cálculo ia até o mês de validade ou depois, o motor dividia pelo último fator da tabela (outubro) e anulava o INPC desse mês. Com a tabela de novembro/2026, a correção saía 0,22% menor. Afetava os cálculos atualizados até a data atual pela tabela do TJMG: R1 em todos os modos, inclusive custas no modo 3. Trechos que terminam num mês que está na tabela (ex.: até 08/2024 em R3, R4 e R7) não mudam.
+- Tabela um mês atrasada em relação ao cálculo (normal até a publicação, na segunda quinzena): a correção vai até o mês de validade, e o log agora registra o mês que falta. Com dois meses de atraso, o cálculo continua recusado.
+- Mês inicial ausente da tabela gera erro, em vez de usar o último fator.
+
 ## [4.7.4] - 2026-12-16
 
 ### Corrigido

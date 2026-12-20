@@ -10,7 +10,7 @@ import subprocess
 import re
 from pathlib import Path
 
-__version__ = "4.7.4"
+__version__ = "4.7.5"
 
 # --- VARIÁVEIS GLOBAIS PARA LAZY LOADING ---
 pd = None
@@ -318,16 +318,34 @@ class TaxasBCBSobDemanda:
         if self._dados is None:
             logging.info("[BCB] nenhuma regra do cálculo usou taxas do Banco Central; API e cache não consultados.")
 
+# Fator do mês de validade da tabela: o valor já está em moeda desse mês.
+FATOR_TJMG_MES_DE_VALIDADE = 1.0
+
+def _indice_tjmg_do_mes(df_tjmg, mes):
+    """Fator da tabela da CGJ/TJMG para o mês (dia 1º).
+
+    A tabela "válida para novembro" termina em outubro: o fator de cada mês leva o valor até o mês
+    de validade, e o de outubro já contém o INPC de outubro. O mês de validade não aparece na
+    tabela porque o fator dele é 1,0. Antes, o motor usava nele o último fator da tabela, o que
+    anulava a correção do último mês.
+    """
+    if mes in df_tjmg.index:
+        return float(df_tjmg.loc[mes, 'ÍNDICE'])
+    if mes > df_tjmg.index[-1]:
+        return FATOR_TJMG_MES_DE_VALIDADE
+    raise ValueError(f"A tabela do TJMG não tem o índice de {mes:%m/%Y}.")
+
 def obter_fator_tjmg(df_tjmg, data_inicio, data_fim):
+    """Fator de correção monetária pela tabela da CGJ/TJMG entre os meses das duas datas."""
     if df_tjmg is None: return 1.0
-    d_ini = pd.to_datetime(f"{data_inicio.year}-{data_inicio.month:02d}-01")
-    d_fim = pd.to_datetime(f"{data_fim.year}-{data_fim.month:02d}-01")
-    if d_fim > df_tjmg.index[-1] + pd.DateOffset(months=2): raise ValueError(f"A Tabela TJMG está defasada!")
-    try: idx_ini = float(df_tjmg.loc[d_ini, 'ÍNDICE'])
-    except KeyError: idx_ini = float(df_tjmg['ÍNDICE'].iloc[-1])
-    try: idx_fim = float(df_tjmg.loc[d_fim, 'ÍNDICE'])
-    except KeyError: idx_fim = float(df_tjmg['ÍNDICE'].iloc[-1])
-    return idx_ini / idx_fim if idx_fim != 0 else 1.0
+    d_ini, d_fim = _mes_inicial(data_inicio), _mes_inicial(data_fim)
+    mes_validade = df_tjmg.index[-1] + pd.DateOffset(months=1)
+    if d_fim > mes_validade + pd.DateOffset(months=1): raise ValueError(f"A Tabela TJMG está defasada!")
+    if d_fim > mes_validade:
+        # Normal até a publicação da tabela do mês (segunda quinzena): a correção para na validade.
+        logging.warning(f"[TJMG] tabela válida para {mes_validade:%m/%Y}, cálculo até {d_fim:%m/%Y}: "
+                        f"falta a correção de {mes_validade:%m/%Y}.")
+    return _indice_tjmg_do_mes(df_tjmg, d_ini) / _indice_tjmg_do_mes(df_tjmg, d_fim)
 
 def calc_tjmg_juros(df_tjmg, data_cm, data_juros, data_calculo):
     fator_cm = obter_fator_tjmg(df_tjmg, data_cm, data_calculo)
