@@ -314,3 +314,14 @@ def test_secoes_do_laudo_numeradas_sem_lacuna(rodar):
     _, laudo = rodar(params())
     numeros = [int(m.group(1)) for linha in laudo if (m := re.match(r'^(\d)\. [A-ZÁÉÍÓÚÇÃÕ]', linha))]
     assert numeros == list(range(1, len(numeros) + 1)) and len(numeros) == 5
+
+
+def test_modo4_com_r1_nao_consulta_o_bcb(rodar, monkeypatch):
+    # R1 (TJMG + 1% a.m.) não usa taxa do BCB: o cálculo sai mesmo com a API e o cache fora do ar.
+    consultas = []
+    def falhar(d):
+        consultas.append(d)
+        raise Exception("Sem conexão API do Banco Central e não há cache local disponível.")
+    monkeypatch.setattr(nash, 'carregar_taxas_bcb', falhar)
+    res, _ = rodar(params(('Regra Sucumbência', 'R1')))
+    assert consultas == [] and res is not None

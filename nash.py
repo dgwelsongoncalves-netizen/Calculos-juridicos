@@ -10,7 +10,7 @@ import subprocess
 import re
 from pathlib import Path
 
-__version__ = "4.7.3"
+__version__ = "4.7.4"
 
 # --- VARIÁVEIS GLOBAIS PARA LAZY LOADING ---
 pd = None
@@ -189,24 +189,70 @@ def _gravar_cache_bcb(df_novo):
             logging.warning(f"Cache do BCB ilegível; será regravado só com a consulta atual: {e_leitura}")
     df_novo.sort_index().to_csv(ARQUIVO_CACHE_BCB)
 
+def _indice_so_data_inicial(df_serie, nome_serie):
+    """Deixa a série do SGS indexada só pela data inicial do período, com uma única coluna.
+
+    Séries com data final (ex.: poupança, SGS 195, rendimento de cada dia de aniversário até o mês
+    seguinte) vêm em formatos diferentes conforme a versão do python-bcb: na 0.4.0, índice 'Date' e
+    uma coluna extra 'dataFim'; na 0.5.0, um MultiIndex ('Date', 'enddate'). O MultiIndex quebrava o
+    resample('MS') e derrubava toda a consulta à API (o cálculo caía no cache, às vezes incompleto).
+    """
+    if isinstance(df_serie.index, pd.MultiIndex):
+        df_serie = df_serie.copy()
+        df_serie.index = pd.DatetimeIndex(df_serie.index.get_level_values(0), name='Date')
+    return df_serie[[nome_serie]]
+
+def _datas_finais_alternativas_sgs(hoje):
+    """Datas finais tentadas, em ordem: hoje (padrão do python-bcb), fim do mês e fim do ano.
+
+    Todas trazem os mesmos dados (o SGS só devolve o que já foi publicado), mas geram URLs diferentes.
+    """
+    return [None, hoje + pd.offsets.MonthEnd(0), hoje + pd.offsets.YearEnd(0)]
+
+def _baixar_serie_sgs(sgs, nome_serie, codigo_sgs, inicio):
+    """Baixa uma série do SGS e, se falhar, repete a consulta com outra data final.
+
+    Em 16/12/2026 a API do BCB (atrás de uma CDN) passou a responder HTTP 304 sem dados para uma URL
+    exata (IPCA, 433, de 01/01/2017 a 16/12/2026), enquanto o mesmo período com um dia a mais ou a
+    menos respondia 200. Um 304 espúrio assim derrubava a consulta inteira e jogava o cálculo no cache.
+    Mudar a data final muda a URL e contorna a resposta corrompida, sem alterar os dados obtidos.
+    """
+    hoje = pd.Timestamp.today().normalize()
+    erro = None
+    for tentativa, data_final in enumerate(_datas_finais_alternativas_sgs(hoje), start=1):
+        try:
+            if data_final is None:
+                df = sgs.get({nome_serie: codigo_sgs}, start=inicio)
+            else:
+                df = sgs.get({nome_serie: codigo_sgs}, start=inicio, end=data_final.strftime('%Y-%m-%d'))
+            if tentativa > 1:
+                logging.info(f"[BCB] série {nome_serie} ({codigo_sgs}) obtida na tentativa {tentativa}, "
+                             f"com data final {data_final:%d/%m/%Y}.")
+            return df
+        except Exception as e_serie:
+            erro = e_serie
+            logging.warning(f"[BCB] série {nome_serie} ({codigo_sgs}) falhou na tentativa {tentativa}: {e_serie}")
+    raise erro
+
 def carregar_taxas_bcb(data_minima):
     try:
         from bcb import sgs
         str_data_inicio = '2010-01-01' if pd.isna(data_minima) else f"{data_minima.year}-{data_minima.month:02d}-01"
-        df_selic = sgs.get({'SELIC': 4390}, start=str_data_inicio).apply(pd.to_numeric, errors='coerce').fillna(0) / 100.0
+        df_selic = _baixar_serie_sgs(sgs, 'SELIC', 4390, str_data_inicio).apply(pd.to_numeric, errors='coerce').fillna(0) / 100.0
         df_selic.index = df_selic.index.to_period('M').to_timestamp()
         
-        df_ipca = sgs.get({'IPCA': 433}, start=str_data_inicio).apply(pd.to_numeric, errors='coerce').fillna(0) / 100.0
+        df_ipca = _baixar_serie_sgs(sgs, 'IPCA', 433, str_data_inicio).apply(pd.to_numeric, errors='coerce').fillna(0) / 100.0
         df_ipca.index = df_ipca.index.to_period('M').to_timestamp()
         
         inicio_tl = max(pd.to_datetime('2024-08-01'), pd.to_datetime(str_data_inicio))
-        df_tl = sgs.get({'TAXA_LEGAL': 29543}, start=inicio_tl.strftime('%Y-%m-%d')).apply(pd.to_numeric, errors='coerce').fillna(0) / 100.0
+        df_tl = _baixar_serie_sgs(sgs, 'TAXA_LEGAL', 29543, inicio_tl.strftime('%Y-%m-%d')).apply(pd.to_numeric, errors='coerce').fillna(0) / 100.0
         df_tl.index = df_tl.index.to_period('M').to_timestamp()
         
-        df_ipca_e = sgs.get({'IPCA_E': 10764}, start=str_data_inicio).apply(pd.to_numeric, errors='coerce').fillna(0) / 100.0
+        df_ipca_e = _baixar_serie_sgs(sgs, 'IPCA_E', 10764, str_data_inicio).apply(pd.to_numeric, errors='coerce').fillna(0) / 100.0
         df_ipca_e.index = df_ipca_e.index.to_period('M').to_timestamp()
         
-        df_poup = sgs.get({'POUPANCA': 195}, start=str_data_inicio).resample('MS').first().apply(pd.to_numeric, errors='coerce').fillna(0) / 100.0
+        df_poup = _indice_so_data_inicial(_baixar_serie_sgs(sgs, 'POUPANCA', 195, str_data_inicio), 'POUPANCA')
+        df_poup = df_poup.resample('MS').first().apply(pd.to_numeric, errors='coerce').fillna(0) / 100.0
         df_poup.index = df_poup.index.to_period('M').to_timestamp()
         
         dados = {'SELIC': df_selic, 'IPCA': df_ipca, 'TAXA_LEGAL': df_tl, 'IPCA_E': df_ipca_e, 'POUPANCA': df_poup}
@@ -241,6 +287,37 @@ def carregar_taxas_bcb(data_minima):
         return dados
 
 # --- 3. MOTORES MATEMÁTICOS ---
+class TaxasBCBSobDemanda:
+    """Taxas do Banco Central buscadas só quando alguma fórmula lê a primeira série.
+
+    Antes, todo cálculo consultava o BCB logo no início, qualquer que fosse a regra. Um cálculo só
+    com R1 (tabela da CGJ/TJMG + juros de 1% a.m., art. 406 do CC na redação anterior à Lei
+    14.905/24) não usa nenhuma taxa do BCB, mas era recusado quando a API e o cache falhavam.
+    Buscar na primeira leitura, e não por uma lista de "regras que usam o BCB", evita que uma
+    regra esquecida na lista receba taxas vazias (fator 1,0 sem aviso). A busca e a conferência de
+    cobertura (carregar_taxas_bcb) são as mesmas de antes e acontecem no máximo uma vez.
+    """
+
+    def __init__(self, data_minima):
+        self._data_minima = data_minima
+        self._dados = None
+
+    @property
+    def consultado(self) -> bool:
+        """Indica se as taxas já foram buscadas (na API ou no cache)."""
+        return self._dados is not None
+
+    def __getitem__(self, serie):
+        if self._dados is None:
+            logging.info(f"[BCB] uma regra do cálculo usa taxas do Banco Central; consultando desde {self._data_minima}.")
+            self._dados = carregar_taxas_bcb(self._data_minima)
+        return self._dados[serie]
+
+    def registrar_se_nao_usado(self):
+        """Registra no log quando o cálculo terminou sem precisar do BCB (rastreabilidade)."""
+        if self._dados is None:
+            logging.info("[BCB] nenhuma regra do cálculo usou taxas do Banco Central; API e cache não consultados.")
+
 def obter_fator_tjmg(df_tjmg, data_inicio, data_fim):
     if df_tjmg is None: return 1.0
     d_ini = pd.to_datetime(f"{data_inicio.year}-{data_inicio.month:02d}-01")
@@ -695,7 +772,7 @@ def executar_nash(caminho_entrada, arquivo_saida):
         datas_min_list = [d for d in [data_acordo_orig, data_inad] if pd.notna(d)]
         if not df_custas_todas.empty:
             datas_min_list.append(df_custas_todas['Data Desembolso'].min())
-        df_bcb = carregar_taxas_bcb(min(datas_min_list) if datas_min_list else data_inad)
+        df_bcb = TaxasBCBSobDemanda(min(datas_min_list) if datas_min_list else data_inad)
 
         def get_fator_acordo(regra_alvo, d_cm, d_jur, d_calc):
             if regra_alvo == 'R1': return calc_tjmg_juros(tabela_tjmg, d_cm, d_jur, d_calc)
@@ -908,6 +985,7 @@ def executar_nash(caminho_entrada, arquivo_saida):
             df_custas_ac=df_custas_ac, total_custas_ac=total_custas_ac, texto_multa=texto_multa, texto_hon=texto_hon,
             historico_bloqueios=historico_bloqueios, data_apuracao=data_apuracao
         )
+        df_bcb.registrar_se_nao_usado()
         custas_analytics = round(total_custas_ac, 2)
         honorarios_analytics = round(valor_hon + hon_523 + hon_523_parcial, 2)
         creditos_analytics = round(subtotal_atualizado + valor_multa + multa_523, 2)
@@ -1007,7 +1085,7 @@ def executar_nash(caminho_entrada, arquivo_saida):
     proporcao_custas, nivel_alerta_custas, msg_alerta_custas = analisar_viabilidade_financeira(df_danos, df_custas, jg_adversa)
 
     datas =pd.concat([df_danos['Data Desembolso'], df_custas['Data Desembolso'], pd.Series([data_citacao, data_evento, data_propositura])]).dropna()
-    df_bcb = carregar_taxas_bcb(datas.min() if not datas.empty else pd.NaT)
+    df_bcb = TaxasBCBSobDemanda(datas.min() if not datas.empty else pd.NaT)
     data_transicao = pd.to_datetime('2024-08-30')
     
     REGRAS_VALIDAS = ['R1','R2','R3','R4','R5','R6','R7']
@@ -1365,6 +1443,7 @@ def executar_nash(caminho_entrada, arquivo_saida):
             prop_hon, prop_custas, hon_perc, hon_fixo
         )
 
+    df_bcb.registrar_se_nao_usado()
     if 'AUTOR' not in atuacao and 'Risco Atual' in df_danos.columns and df_danos['Risco Atual'].sum() > 0:
         gerar_relatorio_exito_cliente(processo, df_danos[df_danos['Risco Atual'] > 0], arquivo_saida)
 

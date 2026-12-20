@@ -919,9 +919,10 @@ def executar(xls, get_param: Callable, caminho_entrada, arquivo_saida, tabela_tj
              params.jg_cliente, params.is_fazenda, params.perc_honorarios, params.majoracao_recursal,
              params.honorarios_fixos > 0, params.proporcao_honorarios, params.proporcao_custas)
 
-    df_bcb = motor.carregar_taxas_bcb(_datas_para_bcb(params, df_pedidos, df_custas))
+    df_bcb = motor.TaxasBCBSobDemanda(_datas_para_bcb(params, df_pedidos, df_custas))
     fatores = Fatores(motor=motor, tabela_tjmg=tabela_tjmg, df_bcb=df_bcb, is_fazenda=params.is_fazenda)
     resultado = calcular(params, df_pedidos, df_custas, fatores)
+    df_bcb.registrar_se_nao_usado()
 
     caminho = gerar_laudo(resultado, Path(arquivo_saida), motor.__version__, run_id, hash_entrada)
     log.info("modulo=sucumbencia run_id=%s evento=laudo_gerado arquivo=%s sha256=%s perda_exigivel=%.2f perda_suspensa=%.2f "

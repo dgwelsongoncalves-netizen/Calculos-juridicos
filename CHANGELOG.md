@@ -1,5 +1,14 @@
 # Changelog
 
+## [4.7.4] - 2026-12-16
+
+### Corrigido
+- **"Erro BCB: Only valid with DatetimeIndex... but got an instance of 'MultiIndex'" em qualquer cálculo, inclusive só com R1:** desde a auditoria de dependências (python-bcb 0.4.0 → 0.5.0), a série da poupança (SGS 195), que tem data final, passou a vir com índice duplo (`Date`, `enddate`). O `resample` falhava, toda a consulta à API era descartada e o cálculo caía no cache local. Quando o cache não cobria o período (ex.: começava em 10/2018 e o cálculo precisava de 2017), a conferência da v4.7.3 recusava o cálculo. Como as taxas do BCB são carregadas em todo cálculo, independentemente da regra, até cálculos só com R1 eram barrados.
+- A série é normalizada para o índice da data inicial nos dois formatos (0.4.0 e 0.5.0). A coluna `dataFim` deixa de ir para o cache.
+- Teste de regressão em `test_nash.py` com os dois formatos, usando dados sintéticos e sem acesso à rede.
+- **"Erro BCB: Download error: code = 433":** em 16/12/2026 a API do BCB passou a responder HTTP 304 sem dados para uma URL exata (IPCA de 01/01/2017 a 16/12/2026), enquanto o mesmo período com outra data final respondia 200. É uma resposta espúria do servidor ou da CDN do BCB. Uma única série falhando descartava a consulta inteira, e o cálculo caía no cache. Agora cada série que falha é consultada de novo com outra data final (fim do mês e, depois, fim do ano). Os dados são os mesmos, porque o SGS só devolve o que já foi publicado. Cada tentativa fica registrada no log. Testes de regressão em `test_nash.py`.
+- **Cálculo que não usa taxa do BCB não depende mais do BCB:** antes, todo cálculo consultava o Banco Central logo no início e era recusado se a API e o cache falhassem, mesmo quando só usava R1 (tabela da CGJ/TJMG + juros de 1% a.m.). Agora as taxas são buscadas só quando alguma fórmula as lê, nos modos 1, 3 e 4 (`TaxasBCBSobDemanda`). Regras que usam Selic, IPCA, IPCA-E ou poupança continuam com a conferência de cobertura e são recusadas sem as taxas, nunca com fator 1,0. O log registra quando o cálculo terminou sem consultar o BCB. No modo 1, as custas continuam corrigidas pela Lei 14.905/24 (IPCA + taxa legal) qualquer que seja a regra dos danos. Por isso, um cálculo com custas ainda consulta o BCB. Testes em `test_nash.py` e `test_sucumbencia.py`.
+
 ## [4.7.3] - 2026-12-10
 
 ### Corrigido

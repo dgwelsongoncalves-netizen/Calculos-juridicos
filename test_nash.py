@@ -458,3 +458,114 @@ def test_gravar_cache_mescla_sem_apagar_meses_antigos(bcb_offline):
     assert gravado.index.max() == pd.Timestamp('2026-11-01')
     assert gravado.loc['2019-06-01', 'SELIC'] == pytest.approx(0.01)  # mês antigo preservado
     assert gravado.loc['2025-03-01', 'SELIC'] == pytest.approx(0.02)  # dado novo prevalece
+
+def _sgs_falso(formato_poupanca):
+    """Imita bcb.sgs.get com dados sintéticos; a poupança (SGS 195) vem no formato da versão indicada."""
+    def get(codigos, start, end=None):
+        (nome, _), = codigos.items()
+        if nome != 'POUPANCA':
+            datas = pd.date_range(start, '2026-11-01', freq='MS', name='Date')
+            return pd.DataFrame({nome: [1.0] * len(datas)}, index=datas)
+        inicios = pd.date_range(start, '2026-11-28', freq='D')  # um rendimento por dia de aniversário
+        fins = inicios + pd.DateOffset(months=1)
+        if formato_poupanca == '0.5.0':
+            indice = pd.MultiIndex.from_arrays([inicios, fins], names=['Date', 'enddate'])
+            return pd.DataFrame({nome: [0.5] * len(inicios)}, index=indice)
+        return pd.DataFrame({'dataFim': fins, nome: [0.5] * len(inicios)}, index=pd.Index(inicios, name='Date'))
+    return get
+
+@pytest.mark.parametrize('formato', ['0.4.0', '0.5.0'])
+def test_api_aceita_poupanca_com_data_final_nas_duas_versoes_do_python_bcb(formato, tmp_path, monkeypatch):
+    # Regressão: no python-bcb 0.5.0 a série 195 vem com MultiIndex (Date, enddate) e o resample
+    # quebrava ("Only valid with DatetimeIndex... got MultiIndex"), derrubando toda consulta à API.
+    import sys, types
+    monkeypatch.setitem(sys.modules, 'bcb', types.SimpleNamespace(sgs=types.SimpleNamespace(get=_sgs_falso(formato))))
+    monkeypatch.setattr(nash, 'ARQUIVO_CACHE_BCB', tmp_path / 'cache_bcb.csv')
+    dados = nash.carregar_taxas_bcb(pd.to_datetime('2017-01-24'))
+    poup = dados['POUPANCA']
+    assert list(poup.columns) == ['POUPANCA']
+    assert poup.index.min() == pd.Timestamp('2017-01-01')
+    assert poup.loc['2020-03-01', 'POUPANCA'] == pytest.approx(0.005)
+    gravado = pd.read_csv(tmp_path / 'cache_bcb.csv', index_col=0, parse_dates=True)
+    assert 'dataFim' not in gravado.columns and gravado.index.min() == pd.Timestamp('2017-01-01')
+
+def test_serie_que_falha_e_repetida_com_outra_data_final(tmp_path, monkeypatch):
+    # Regressão: o BCB respondeu HTTP 304 sem dados para a URL exata do IPCA com data final = hoje.
+    import sys, types
+    sgs_normal = _sgs_falso('0.5.0')
+    chamadas = []
+    def get(codigos, start, end=None):
+        chamadas.append((list(codigos)[0], end))
+        if 'IPCA' in codigos and end is None:
+            raise RuntimeError('Download error: code = 433')
+        return sgs_normal(codigos, start, end)
+    monkeypatch.setitem(sys.modules, 'bcb', types.SimpleNamespace(sgs=types.SimpleNamespace(get=get)))
+    monkeypatch.setattr(nash, 'ARQUIVO_CACHE_BCB', tmp_path / 'cache_bcb.csv')
+    dados = nash.carregar_taxas_bcb(pd.to_datetime('2017-01-24'))
+    assert dados['IPCA'].index.min() == pd.Timestamp('2017-01-01')
+    tentativas_ipca = [end for nome, end in chamadas if nome == 'IPCA']
+    assert tentativas_ipca[0] is None and tentativas_ipca[1] is not None and len(tentativas_ipca) == 2
+
+def test_serie_que_falha_em_todas_as_tentativas_propaga_o_erro():
+    class SgsForaDoAr:
+        @staticmethod
+        def get(codigos, start, end=None):
+            raise RuntimeError('fora do ar')
+    with pytest.raises(RuntimeError, match='fora do ar'):
+        nash._baixar_serie_sgs(SgsForaDoAr, 'IPCA', 433, '2017-01-01')
+
+
+# --- BCB SÓ QUANDO A REGRA PRECISA (v4.7.4) ---
+# R1 usa a tabela da CGJ/TJMG + juros de 1% a.m.; nenhuma taxa do BCB. Antes, todo cálculo
+# consultava o BCB e era recusado se a API e o cache falhassem, mesmo só com R1.
+
+@pytest.fixture
+def bcb_indisponivel(monkeypatch):
+    """BCB e cache indisponíveis; conta quantas vezes o motor tentou consultá-los."""
+    consultas = []
+    def falhar(data_minima):
+        consultas.append(data_minima)
+        raise Exception("Sem conexão API do Banco Central e não há cache local disponível.")
+    monkeypatch.setattr(nash, 'carregar_taxas_bcb', falhar)
+    return consultas
+
+def _danos_com_regra(regra):
+    return {'ID / Folha': ['1'], 'Descrição': ['Dano'], 'Data Desembolso': ['24/01/2017'],
+            'Valor Histórico': [10000.0], 'Regra': [regra], 'Valor Pedido Inicial': [12000.0]}
+
+def _executar_sem_bcb(tmp_path, monkeypatch, tjmg, danos, custas=None):
+    monkeypatch.setattr(nash, 'carregar_tjmg', lambda: tjmg)
+    monkeypatch.setattr(nash, 'converter_para_pdf', lambda _p: False)
+    entrada, saida = tmp_path / 'entrada.xlsx', tmp_path / 'laudo entrada.xlsx'
+    custas = custas or {'ID / Folha': [], 'Descrição': [], 'Data Desembolso': [], 'Valor Histórico': []}
+    with pd.ExcelWriter(entrada) as w:
+        pd.DataFrame([['Processo', 'SINTETICO'], ['Atuação', 'AUTOR'], ['Termo Inicial Juros', 'Desembolso']]).set_index(0).to_excel(w, sheet_name='Parametros', header=False)
+        pd.DataFrame(danos).to_excel(w, sheet_name='Danos', index=False)
+        pd.DataFrame(custas).to_excel(w, sheet_name='Custas', index=False)
+    return nash.executar_nash(entrada, saida)
+
+def test_calculo_so_com_r1_nao_consulta_o_bcb(tmp_path, monkeypatch, mock_tjmg_longo, bcb_indisponivel):
+    res = _executar_sem_bcb(tmp_path, monkeypatch, mock_tjmg_longo, _danos_com_regra('R1'))
+    assert bcb_indisponivel == []
+    assert res is not None
+
+def test_custas_no_modo_1_usam_ipca_mesmo_com_danos_em_r1(tmp_path, monkeypatch, mock_tjmg_longo, bcb_indisponivel):
+    # Comportamento atual (desde a v2.5.0): no cumprimento de sentença as custas são corrigidas
+    # pela Lei 14.905/24 (IPCA + taxa legal), qualquer que seja a regra dos danos. Por isso precisam do BCB.
+    custas = {'ID / Folha': ['c'], 'Descrição': ['custa'], 'Data Desembolso': ['20/11/2017'], 'Valor Histórico': [500.0]}
+    with pytest.raises(Exception, match='Banco Central'):
+        _executar_sem_bcb(tmp_path, monkeypatch, mock_tjmg_longo, _danos_com_regra('R1'), custas)
+
+def test_calculo_com_regra_que_usa_selic_continua_recusado_sem_bcb(tmp_path, monkeypatch, mock_tjmg_longo, bcb_indisponivel):
+    # Garantia contra o fator 1,0 silencioso: sem taxas, a R5 não pode gerar laudo.
+    with pytest.raises(Exception, match='Banco Central'):
+        _executar_sem_bcb(tmp_path, monkeypatch, mock_tjmg_longo, _danos_com_regra('R5'))
+    assert len(bcb_indisponivel) == 1
+
+def test_taxas_sob_demanda_consulta_uma_vez_e_so_quando_lidas(monkeypatch):
+    consultas = []
+    monkeypatch.setattr(nash, 'carregar_taxas_bcb', lambda d: consultas.append(d) or {'SELIC': 'selic', 'IPCA': 'ipca'})
+    taxas = nash.TaxasBCBSobDemanda(pd.Timestamp('2017-01-01'))
+    assert not taxas.consultado and consultas == []
+    assert taxas['SELIC'] == 'selic' and taxas['IPCA'] == 'ipca'
+    assert consultas == [pd.Timestamp('2017-01-01')] and taxas.consultado
