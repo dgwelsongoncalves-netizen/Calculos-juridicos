@@ -25,6 +25,8 @@ CAMPOS_SO_MODO_SUCUMBENCIA = (ops.CAMPO_DESFECHO, ops.CAMPO_REGRA, ops.CAMPO_JUR
 # continuam editáveis: o art. 523 também incide contra a cliente, e os juros valem para as custas [ADVERSA].
 CAMPOS_TRAVADOS_MODO_SUCUMBENCIA = ("Atuação", "Base Honorários")
 ARQUIVO_RASCUNHO = Path.home() / ".nash_rascunho_auto.xlsx"
+# Usuários do sistema operacional que veem a aba 7. Só oculta a aba: não é controle de acesso aos dados.
+USUARIOS_DASHBOARD_ADMIN = ("darllen", "darllenwgoncalves", "seu_usuario_windows")
 
 
 class NashDataEntryGUI:
@@ -1654,7 +1656,7 @@ class NashDataEntryGUI:
 
     def criar_aba_dashboard_restrita(self):
         usuario_atual = getpass.getuser().lower()
-        if usuario_atual not in ["darllen", "seu_usuario_windows"]:
+        if usuario_atual not in USUARIOS_DASHBOARD_ADMIN:
             return
 
         self.aba_dashboard_admin = ttk.Frame(self.notebook, padding=10)

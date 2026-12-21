@@ -1,5 +1,10 @@
 # Changelog
 
+## [Não lançado]
+
+### Corrigido
+- **Aba "7. Dashboard (Admin)" ausente na máquina nova:** a aba só aparece para os usuários do sistema listados no código, e o nome de usuário mudou na migração. Usuário novo incluído na lista, agora em `USUARIOS_DASHBOARD_ADMIN` (`interface_v3.py`).
+
 ## [4.7.5] - 2026-12-20
 
 ### Corrigido
